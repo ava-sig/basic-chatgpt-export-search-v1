@@ -1,0 +1,844 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>basic-chatgpt-export-search</title>
+    <style>
+      :root { color-scheme: light; }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        background: #fff;
+        color: #000;
+        font-family: "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Georgia, serif;
+        line-height: 1.55;
+      }
+      main { max-width: 980px; margin: 0 auto; padding: 32px 20px 64px; }
+      h1, h2, p { margin: 0; }
+      h1 { font-size: 1.45rem; font-weight: 700; }
+      .intro { margin-top: 8px; font-size: 0.98rem; }
+      form { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px; margin-top: 24px; }
+      input[type="text"] {
+        width: 100%; border: 1px solid #111; padding: 12px 14px; font: inherit; font-size: 1rem; background: #fff; color: #000;
+      }
+      input[type="text"]:focus, button:focus, .occurrence-link:focus { outline: 2px solid #000; outline-offset: 2px; }
+      button {
+        border: 1px solid #111; background: #000; color: #fff; padding: 12px 18px; font: inherit; font-size: 1rem; cursor: pointer;
+      }
+      button[disabled] { opacity: 0.7; cursor: wait; }
+      .status { min-height: 1.5rem; margin-top: 16px; font-size: 0.94rem; }
+      .system-panel, .display-panel {
+        margin-top: 18px; border: 1px solid #111; padding: 12px 14px; display: grid; gap: 8px;
+      }
+      .system-meta, .display-toggle { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+      .display-toggle input[type="checkbox"] { width: 16px; height: 16px; margin: 0; }
+      .system-note, .display-note { font-size: 0.88rem; color: #333; }
+      .system-note code { word-break: break-all; }
+      .progress { margin-top: 18px; }
+      .progress[hidden] { display: none; }
+      .squares { display: grid; grid-template-columns: repeat(20, minmax(0, 1fr)); gap: 4px; }
+      .square { aspect-ratio: 1 / 1; border: 1px solid #111; background: #fff; }
+      .square.filled { background: #000; }
+      .progress-label { margin-top: 8px; font-size: 0.9rem; }
+      .error { color: #8a0000; }
+      .meta, nav { margin-top: 22px; }
+      .meta { display: grid; gap: 6px; }
+      nav { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+      .occurrence-link {
+        display: inline-block; border: 1px solid #111; padding: 4px 8px; color: #000; text-decoration: none;
+      }
+      .occurrence-link[aria-current="page"] { background: #000; color: #fff; }
+      .occurrence-link.group-hover, .occurrence-link.group-hover[aria-current="page"] { background: #e6e6e6; color: #000; }
+      .transcript { margin-top: 28px; border-top: 1px solid #111; }
+      article { padding: 18px 0; border-bottom: 1px solid #e0e0e0; }
+      article.user-turn { background: #f3f3f3; padding: 18px 14px; }
+      article.target-turn { outline: 2px solid #111; outline-offset: 3px; scroll-margin-top: 24px; }
+      .message-path { margin-bottom: 6px; font-size: 0.72rem; color: #555; word-break: break-all; }
+      .message-path a { color: inherit; }
+      .role { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; margin-bottom: 8px; font-size: 0.84rem; letter-spacing: 0.08em; text-transform: uppercase; }
+      .timestamp { font-size: 0.78rem; letter-spacing: 0; text-transform: none; color: #555; white-space: nowrap; }
+      .markdown-body { font-size: 1rem; }
+      .markdown-body > *:first-child { margin-top: 0; }
+      .markdown-body > *:last-child { margin-bottom: 0; }
+      .markdown-body p, .markdown-body ul, .markdown-body ol, .markdown-body blockquote, .markdown-body table, .markdown-body pre, .markdown-body hr { margin: 0 0 1em; }
+      .markdown-body h1, .markdown-body h2, .markdown-body h3, .markdown-body h4, .markdown-body h5, .markdown-body h6 { margin: 1.15em 0 0.5em; line-height: 1.25; }
+      .markdown-body h1 { font-size: 1.45rem; }
+      .markdown-body h2 { font-size: 1.2rem; }
+      .markdown-body h3 { font-size: 1.05rem; }
+      .markdown-body ul, .markdown-body ol { padding-left: 1.4em; }
+      .markdown-body li + li { margin-top: 0.25em; }
+      .markdown-body blockquote { padding-left: 12px; border-left: 3px solid #ccc; color: #222; }
+      .markdown-body code { font-family: "SFMono-Regular", Menlo, Consolas, monospace; font-size: 0.92em; background: #f3f3f3; padding: 0.08em 0.28em; }
+      .markdown-body pre { white-space: pre-wrap; word-break: break-word; padding: 12px; border: 1px solid #e0e0e0; background: #f7f7f7; }
+      .markdown-body pre code { background: transparent; padding: 0; }
+      .markdown-body table { border-collapse: collapse; width: 100%; }
+      .markdown-body th, .markdown-body td { border: 1px solid #d8d8d8; padding: 6px 8px; text-align: left; vertical-align: top; }
+      .markdown-body a { color: #000; }
+      .attachment-stack { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 12px; align-items: flex-start; }
+      .attachment-media { margin: 0; flex: 0 0 auto; max-width: min(25%, 220px); }
+      .attachment-media.target-attachment { outline: 2px solid #111; outline-offset: 3px; scroll-margin-top: 24px; }
+      .attachment-media img { display: block; width: 100%; height: auto; border: 1px solid #d8d8d8; }
+      .attachment-media audio { width: 100%; max-width: 100%; }
+      .attachment-caption { margin-top: 6px; font-size: 0.88rem; color: #333; }
+      .attachment-id { margin-top: 4px; font-size: 0.72rem; color: #555; word-break: break-all; }
+      .missing-attachment { padding: 10px; border: 1px solid #d8d8d8; background: #f7f7f7; font-size: 0.9rem; }
+      mark.search-hit { background: #111; color: #fff; padding: 0 0.08em; }
+      .message-expand { margin-top: 10px; border: 1px solid #111; background: #fff; color: #000; padding: 6px 10px; font-size: 0.9rem; }
+      .empty { margin-top: 28px; border-top: 1px solid #111; padding-top: 18px; }
+      .scroll-top {
+        position: fixed;
+        right: 18px;
+        bottom: 18px;
+        width: 40px;
+        height: 40px;
+        border: 1px solid #111;
+        background: #fff;
+        color: #000;
+        font: inherit;
+        font-size: 1.1rem;
+        line-height: 1;
+        cursor: pointer;
+        z-index: 10;
+      }
+      @media (max-width: 640px) {
+        main { padding: 24px 14px 48px; }
+        form { grid-template-columns: 1fr; }
+        button { width: 100%; }
+        .attachment-media { max-width: calc(50% - 5px); }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>basic-chatgpt-export-search</h1>
+      <p class="intro">Search ingested ChatGPT exports by text, conversation id, or asset id across local <code>*.ndjson</code> shards and resolved media.</p>
+
+      <section class="system-panel">
+        <div class="system-meta"><strong id="archive-count">Checking archives…</strong></div>
+        <div id="system-note" class="system-note"></div>
+      </section>
+
+      <section class="system-panel">
+        <div class="system-meta">
+          <strong>Archive ingest</strong>
+          <button id="discover-imports-button" type="button">Discover exports</button>
+          <button id="run-imports-button" type="button">Import discovered</button>
+        </div>
+        <div id="import-note" class="system-note">Scans common Downloads folders for ChatGPT exports with <code>conversations.json</code>.</div>
+        <div id="import-results" class="system-note"></div>
+      </section>
+
+      <form id="search-form">
+        <input id="query" name="query" type="text" autocomplete="off" spellcheck="false" placeholder="Search assistant message text" aria-label="Search assistant message text">
+        <button id="submit-button" type="submit">Search</button>
+      </form>
+
+      <section class="display-panel">
+        <label class="display-toggle" for="compact-assistant-toggle">
+          <input id="compact-assistant-toggle" type="checkbox">
+          <span>Compact assistant answers</span>
+        </label>
+        <div class="display-note">When enabled, assistant answers open as 500-character previews and can be expanded inline. Preference is saved in a cookie.</div>
+      </section>
+
+      <div id="status" class="status" aria-live="polite"></div>
+      <section id="progress" class="progress" hidden aria-live="polite">
+        <div id="squares" class="squares" aria-hidden="true"></div>
+        <div id="progress-label" class="progress-label"></div>
+      </section>
+      <section id="result"></section>
+      <button id="scroll-top-button" class="scroll-top" type="button" aria-label="Scroll to top">↑</button>
+    </main>
+
+    <script>
+      const form = document.getElementById("search-form");
+      const input = document.getElementById("query");
+      const button = document.getElementById("submit-button");
+      const statusEl = document.getElementById("status");
+      const progressEl = document.getElementById("progress");
+      const squaresEl = document.getElementById("squares");
+      const progressLabelEl = document.getElementById("progress-label");
+      const resultEl = document.getElementById("result");
+      const scrollTopButton = document.getElementById("scroll-top-button");
+      const archiveCountEl = document.getElementById("archive-count");
+      const systemNoteEl = document.getElementById("system-note");
+      const discoverImportsButton = document.getElementById("discover-imports-button");
+      const runImportsButton = document.getElementById("run-imports-button");
+      const importNoteEl = document.getElementById("import-note");
+      const importResultsEl = document.getElementById("import-results");
+      const compactAssistantToggle = document.getElementById("compact-assistant-toggle");
+      const squareCount = 20;
+      const previewLimit = 500;
+      const compactAssistantCookie = "compact_assistant_answers";
+      let pollTimer = null;
+      let activeJobId = null;
+      let discoveredImports = [];
+
+      function escapeHtml(value) {
+        return String(value)
+          .replaceAll("&", "&amp;")
+          .replaceAll("<", "&lt;")
+          .replaceAll(">", "&gt;")
+          .replaceAll('"', "&quot;")
+          .replaceAll("'", "&#39;");
+      }
+
+      function decodeHtmlEntities(value) {
+        const parser = new DOMParser();
+        const doc = parser.parseFromString(String(value || ""), "text/html");
+        return doc.documentElement.textContent || "";
+      }
+
+      function setCookie(name, value, days = 365) {
+        const expires = new Date(Date.now() + days * 24 * 60 * 60 * 1000).toUTCString();
+        document.cookie = `${name}=${encodeURIComponent(value)}; expires=${expires}; path=/; SameSite=Lax`;
+      }
+
+      function getCookie(name) {
+        const parts = document.cookie.split(";").map((item) => item.trim());
+        for (const part of parts) {
+          if (part.startsWith(`${name}=`)) {
+            return decodeURIComponent(part.slice(name.length + 1));
+          }
+        }
+        return "";
+      }
+
+      function compactAssistantEnabled() {
+        return getCookie(compactAssistantCookie) === "1";
+      }
+
+      function renderInlineMarkdown(value) {
+        let text = escapeHtml(value);
+        text = text.replace(/`([^`]+)`/g, "<code>$1</code>");
+        text = text.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, '<a href="$2">$1</a>');
+        text = text.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+        text = text.replace(/\*([^*\n]+)\*/g, "<em>$1</em>");
+        return text;
+      }
+
+      function isTableSeparator(line) {
+        return /^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/.test(line);
+      }
+
+      function splitTableRow(line) {
+        return line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((cell) => cell.trim());
+      }
+
+      function renderMarkdown(text) {
+        const source = decodeHtmlEntities(text || "").replace(/\r\n/g, "\n");
+        const lines = source.split("\n");
+        const html = [];
+        let index = 0;
+
+        const flushParagraph = (buffer) => {
+          if (!buffer.length) return;
+          html.push(`<p>${renderInlineMarkdown(buffer.join(" "))}</p>`);
+          buffer.length = 0;
+        };
+
+        while (index < lines.length) {
+          const trimmed = lines[index].trim();
+          if (!trimmed) { index += 1; continue; }
+
+          if (/^```/.test(trimmed)) {
+            const codeLines = [];
+            index += 1;
+            while (index < lines.length && !lines[index].trim().startsWith("```")) {
+              codeLines.push(lines[index]);
+              index += 1;
+            }
+            if (index < lines.length) index += 1;
+            html.push(`<pre><code>${escapeHtml(codeLines.join("\n"))}</code></pre>`);
+            continue;
+          }
+
+          const headingMatch = trimmed.match(/^(#{1,6})\s+(.*)$/);
+          if (headingMatch) {
+            const level = headingMatch[1].length;
+            html.push(`<h${level}>${renderInlineMarkdown(headingMatch[2])}</h${level}>`);
+            index += 1;
+            continue;
+          }
+
+          if (/^---+$/.test(trimmed) || /^\*\*\*+$/.test(trimmed)) {
+            html.push("<hr>");
+            index += 1;
+            continue;
+          }
+
+          if (trimmed.includes("|") && index + 1 < lines.length && isTableSeparator(lines[index + 1])) {
+            const header = splitTableRow(trimmed);
+            const rows = [];
+            index += 2;
+            while (index < lines.length && lines[index].trim().includes("|") && lines[index].trim()) {
+              rows.push(splitTableRow(lines[index]));
+              index += 1;
+            }
+            html.push(`<table><thead><tr>${header.map((cell) => `<th>${renderInlineMarkdown(cell)}</th>`).join("")}</tr></thead><tbody>${rows.map((row) => `<tr>${row.map((cell) => `<td>${renderInlineMarkdown(cell)}</td>`).join("")}</tr>`).join("")}</tbody></table>`);
+            continue;
+          }
+
+          if (/^>\s?/.test(trimmed)) {
+            const quoteLines = [];
+            while (index < lines.length && /^>\s?/.test(lines[index].trim())) {
+              quoteLines.push(lines[index].trim().replace(/^>\s?/, ""));
+              index += 1;
+            }
+            html.push(`<blockquote>${quoteLines.map((entry) => `<p>${renderInlineMarkdown(entry)}</p>`).join("")}</blockquote>`);
+            continue;
+          }
+
+          if (/^[-*]\s+/.test(trimmed)) {
+            const items = [];
+            while (index < lines.length && /^[-*]\s+/.test(lines[index].trim())) {
+              items.push(lines[index].trim().replace(/^[-*]\s+/, ""));
+              index += 1;
+            }
+            html.push(`<ul>${items.map((item) => `<li>${renderInlineMarkdown(item)}</li>`).join("")}</ul>`);
+            continue;
+          }
+
+          if (/^\d+\.\s+/.test(trimmed)) {
+            const items = [];
+            while (index < lines.length && /^\d+\.\s+/.test(lines[index].trim())) {
+              items.push(lines[index].trim().replace(/^\d+\.\s+/, ""));
+              index += 1;
+            }
+            html.push(`<ol>${items.map((item) => `<li>${renderInlineMarkdown(item)}</li>`).join("")}</ol>`);
+            continue;
+          }
+
+          const paragraph = [];
+          while (index < lines.length) {
+            const current = lines[index].trim();
+            if (!current || /^```/.test(current) || /^(#{1,6})\s+/.test(current) || /^>\s?/.test(current) || /^[-*]\s+/.test(current) || /^\d+\.\s+/.test(current) || /^---+$/.test(current) || /^\*\*\*+$/.test(current)) break;
+            if (current.includes("|") && index + 1 < lines.length && isTableSeparator(lines[index + 1])) break;
+            paragraph.push(current);
+            index += 1;
+          }
+          flushParagraph(paragraph);
+        }
+
+        return html.join("");
+      }
+
+      function renderRichBody(value) {
+        const text = decodeHtmlEntities(value || "");
+        try {
+          return renderMarkdown(text) || `<p>${escapeHtml(text)}</p>`;
+        } catch {
+          return `<p>${escapeHtml(text)}</p>`;
+        }
+      }
+
+      function buildPreviewText(value, limit = previewLimit) {
+        const text = decodeHtmlEntities(value || "").replace(/\s+/g, " ").trim();
+        if (text.length <= limit) return { text, truncated: false };
+        const slice = text.slice(0, limit);
+        const lastBoundary = slice.lastIndexOf(" ");
+        const preview = (lastBoundary > Math.floor(limit * 0.6) ? slice.slice(0, lastBoundary) : slice).trim();
+        return { text: `${preview}…`, truncated: true };
+      }
+
+      function padIndex(index) { return String(index).padStart(2, "0"); }
+
+      function setStatus(message, isError = false) {
+        statusEl.textContent = message;
+        statusEl.className = isError ? "status error" : "status";
+      }
+
+      function stopPolling() {
+        if (pollTimer) {
+          window.clearTimeout(pollTimer);
+          pollTimer = null;
+        }
+      }
+
+      function setProgress(progress, label, visible = true) {
+        if (!visible) {
+          progressEl.hidden = true;
+          squaresEl.innerHTML = "";
+          progressLabelEl.textContent = "";
+          return;
+        }
+
+        progressEl.hidden = false;
+        const safeProgress = Math.max(0, Math.min(progress || 0, 1));
+        const filled = Math.round(safeProgress * squareCount);
+        squaresEl.innerHTML = Array.from({ length: squareCount }, (_, index) => `<span class="square${index < filled ? " filled" : ""}"></span>`).join("");
+        progressLabelEl.textContent = label;
+      }
+
+      function findGroupForIndex(index, groups) {
+        if (!Array.isArray(groups)) return null;
+        return groups.find((group) => index >= group.start && index <= group.end) || null;
+      }
+
+      function renderLinks(total, current, query, groups, navigation = null) {
+        if (total <= 1) return "";
+        const activeStart = Number(navigation?.conversation_match_start || 0);
+        const activeEnd = Number(navigation?.conversation_match_end || 0);
+        const links = [];
+
+        for (let index = 1; index <= total; index += 1) {
+          const isCurrent = index === current;
+          const href = `/?q=${encodeURIComponent(query)}&index=${index}`;
+          const group = findGroupForIndex(index, groups);
+          const start = Number(group?.start || 0);
+          const end = Number(group?.end || 0);
+          const inActive = activeStart > 0 && activeEnd >= activeStart && index >= activeStart && index <= activeEnd;
+          links.push(`<a class="occurrence-link" href="${href}" data-index="${index}" ${start ? `data-group-start="${start}" data-group-end="${end}"` : ""} ${inActive ? 'data-in-current-group="true"' : ""} ${isCurrent ? 'aria-current="page"' : ""}>${padIndex(index)}</a>`);
+        }
+
+        return `<nav aria-label="Occurrences">${links.join("")}</nav>`;
+      }
+
+      function formatTimestamp(value) {
+        if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return "";
+        const date = new Date(value * 1000);
+        if (Number.isNaN(date.getTime())) return "";
+        return new Intl.DateTimeFormat(undefined, {
+          year: "numeric",
+          month: "2-digit",
+          day: "2-digit",
+          hour: "2-digit",
+          minute: "2-digit",
+        }).format(date);
+      }
+
+      function renderTranscript(result, total, current, query, navigationGroups = []) {
+        const transcript = result.transcript.map((message, messageIndex) => {
+          const role = escapeHtml(message.role);
+          const compact = compactAssistantEnabled() && message.role === "assistant";
+          const preview = compact ? buildPreviewText(message.body) : null;
+          const fullBody = renderRichBody(message.body);
+          const previewBody = preview ? `<p>${escapeHtml(preview.text)}</p>` : "";
+          const body = compact && preview && preview.truncated ? previewBody : fullBody;
+          const isStructuralLookup = result.view_mode === "asset" || result.view_mode === "conversation";
+          const isTarget = isStructuralLookup && message.node_id && result.node_id && message.node_id === result.node_id;
+          const articleClass = [message.role === "user" ? "user-turn" : "", isTarget ? "target-turn" : ""].filter(Boolean).join(" ");
+          const timestamp = formatTimestamp(message.create_time);
+          const expandable = compact && preview && preview.truncated;
+          const bodyId = `message-body-${messageIndex}-${message.node_id || "node"}`;
+          const articleId = `message-${message.node_id || messageIndex}`;
+          const conversationId = result.conversation_id || "";
+          const conversationHref = conversationId ? `/?q=${encodeURIComponent(conversationId)}&index=1` : "";
+          const messagePath = conversationId && message.node_id
+            ? `<a href="${conversationHref}">${escapeHtml(conversationId)}</a> &gt; ${escapeHtml(message.node_id)}`
+            : conversationId
+              ? `<a href="${conversationHref}">${escapeHtml(conversationId)}</a>`
+              : escapeHtml(message.node_id || "");
+          const attachments = Array.isArray(message.attachments) ? message.attachments : [];
+          const attachmentsHtml = attachments.length ? `<div class="attachment-stack">${attachments.map((attachment) => {
+            const isTargetAttachment = attachment.asset_id && result.matched_asset_id && attachment.asset_id === result.matched_asset_id;
+            const assetIdHtml = attachment.asset_id ? `<div class="attachment-id">${escapeHtml(attachment.asset_id)}</div>` : "";
+            if (attachment.kind === "image") {
+              if (attachment.missing) {
+                return `<figure class="attachment-media${isTargetAttachment ? ' target-attachment' : ''}" ${isTargetAttachment ? 'data-target-attachment="true"' : ''}><div class="missing-attachment">Image ${escapeHtml(attachment.asset_id || "[unknown]")} referenced here is not included in your export</div>${assetIdHtml}</figure>`;
+              }
+              return `<figure class="attachment-media${isTargetAttachment ? ' target-attachment' : ''}" ${isTargetAttachment ? 'data-target-attachment="true"' : ''}><a href="${escapeHtml(attachment.url || "")}" target="_blank" rel="noreferrer"><img src="${escapeHtml(attachment.url || "")}" alt="Chat attachment"></a>${attachment.width || attachment.height || attachment.size_bytes ? `<figcaption class="attachment-caption">${[
+                attachment.width && attachment.height ? `${attachment.width}x${attachment.height}` : "",
+                Number.isFinite(attachment.size_bytes) && attachment.size_bytes > 0 ? `${Math.round(attachment.size_bytes / 1024)} KB` : "",
+              ].filter(Boolean).join(" • ")}</figcaption>` : ""}${assetIdHtml}</figure>`;
+            }
+
+            if (attachment.kind === "audio") {
+              if (attachment.missing) {
+                return `<figure class="attachment-media${isTargetAttachment ? ' target-attachment' : ''}" ${isTargetAttachment ? 'data-target-attachment="true"' : ''}><div class="missing-attachment">Audio ${escapeHtml(attachment.asset_id || "[unknown]")} referenced here is not included in your export</div>${assetIdHtml}</figure>`;
+              }
+              return `<figure class="attachment-media${isTargetAttachment ? ' target-attachment' : ''}" ${isTargetAttachment ? 'data-target-attachment="true"' : ''}><audio controls preload="metadata" src="${escapeHtml(attachment.url || "")}"></audio>${assetIdHtml}</figure>`;
+            }
+
+            if (attachment.missing) {
+              return `<div class="attachment-media${isTargetAttachment ? ' target-attachment' : ''}" ${isTargetAttachment ? 'data-target-attachment="true"' : ''}><div class="missing-attachment">Attachment ${escapeHtml(attachment.asset_id || "[unknown]")} referenced here is not included in your export</div>${assetIdHtml}</div>`;
+            }
+            return `<div class="attachment-media${isTargetAttachment ? ' target-attachment' : ''}" ${isTargetAttachment ? 'data-target-attachment="true"' : ''}><p class="attachment-caption"><a href="${escapeHtml(attachment.url || "")}">Open attachment</a></p>${assetIdHtml}</div>`;
+          }).join("")}</div>` : "";
+          return `<article id="${escapeHtml(articleId)}" class="${articleClass}" ${isTarget ? 'data-target-turn="true"' : ""}>${messagePath ? `<div class="message-path">${messagePath}</div>` : ""}<strong class="role"><span>${role}</span>${timestamp ? `<span class="timestamp">${escapeHtml(timestamp)}</span>` : ""}</strong><div id="${escapeHtml(bodyId)}" class="markdown-body" data-full-body="${escapeHtml(message.body)}" data-preview-body="${preview ? escapeHtml(preview.text) : ""}" data-expanded="${expandable ? "false" : "true"}">${body}</div>${attachmentsHtml}${expandable ? `<button class="message-expand" type="button" data-target="${escapeHtml(bodyId)}">Expand</button>` : ""}</article>`;
+        }).join("");
+
+        return `
+          <section class="meta">
+            <div><strong>Title:</strong> ${escapeHtml(result.title || "Untitled")}</div>
+            <div><strong>Archive:</strong> ${escapeHtml(result.archive?.label || "unknown")}</div>
+            <div><strong>Match:</strong> ${padIndex(current)} / ${padIndex(total)}</div>
+          </section>
+          ${renderLinks(total, current, query, navigationGroups, result.navigation)}
+          <section class="transcript">${transcript}</section>
+        `;
+      }
+
+      function scrollToRenderedTarget() {
+        const target = resultEl.querySelector('[data-target-attachment="true"]') || resultEl.querySelector('[data-target-turn="true"]');
+        if (!target) return;
+
+        window.requestAnimationFrame(() => {
+          window.requestAnimationFrame(() => {
+            target.scrollIntoView({ behavior: 'auto', block: 'center' });
+          });
+        });
+      }
+
+      function highlightQueryInElement(element, query) {
+        if (!element || !query) return;
+
+        const loweredQuery = String(query).toLowerCase();
+        if (!loweredQuery) return;
+
+        const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT, {
+          acceptNode(node) {
+            if (!node.nodeValue || !node.nodeValue.trim()) {
+              return NodeFilter.FILTER_REJECT;
+            }
+
+            const parent = node.parentElement;
+            if (!parent) {
+              return NodeFilter.FILTER_ACCEPT;
+            }
+
+            if (parent.closest('mark.search-hit, code, pre, script, style')) {
+              return NodeFilter.FILTER_REJECT;
+            }
+
+            return NodeFilter.FILTER_ACCEPT;
+          }
+        });
+
+        const textNodes = [];
+        let currentNode = walker.nextNode();
+        while (currentNode) {
+          textNodes.push(currentNode);
+          currentNode = walker.nextNode();
+        }
+
+        for (const textNode of textNodes) {
+          const source = textNode.nodeValue;
+          const lowered = source.toLowerCase();
+          const firstIndex = lowered.indexOf(loweredQuery);
+          if (firstIndex === -1) continue;
+
+          const fragment = document.createDocumentFragment();
+          let cursor = 0;
+
+          while (cursor < source.length) {
+            const matchIndex = lowered.indexOf(loweredQuery, cursor);
+            if (matchIndex === -1) {
+              fragment.append(document.createTextNode(source.slice(cursor)));
+              break;
+            }
+
+            if (matchIndex > cursor) {
+              fragment.append(document.createTextNode(source.slice(cursor, matchIndex)));
+            }
+
+            const mark = document.createElement('mark');
+            mark.className = 'search-hit';
+            mark.textContent = source.slice(matchIndex, matchIndex + query.length);
+            fragment.append(mark);
+            cursor = matchIndex + query.length;
+          }
+
+          textNode.parentNode.replaceChild(fragment, textNode);
+        }
+      }
+
+      async function refreshSystemStatus() {
+        try {
+          const response = await fetch('/api/system/status');
+          const payload = await response.json();
+          if (!response.ok) throw new Error(payload.error || 'Failed to load archive status.');
+          archiveCountEl.textContent = `${payload.archive_count} archive${payload.archive_count === 1 ? '' : 's'} discovered`;
+          systemNoteEl.innerHTML = `<div><strong>Chats directory:</strong> <code>${escapeHtml(payload.chats_dir)}</code></div><div><strong>Assets:</strong> ${payload.image_asset_count || 0} images, ${payload.audio_asset_count || 0} audio</div>`;
+        } catch (error) {
+          archiveCountEl.textContent = error.message;
+          systemNoteEl.textContent = '';
+        }
+      }
+
+      function renderImportCandidates(candidates) {
+        if (!Array.isArray(candidates) || candidates.length === 0) {
+          importResultsEl.innerHTML = '<div>No importable archives discovered.</div>';
+          return;
+        }
+
+        importResultsEl.innerHTML = candidates.map((candidate) => {
+          if (candidate.error) {
+            return `<div><strong>${escapeHtml(candidate.label || candidate.path || 'archive')}</strong>: ${escapeHtml(candidate.error)}</div>`;
+          }
+
+          const newCount = Number(candidate.new_conversation_count || 0);
+          const alreadyCount = Number(candidate.already_ingested_count || 0);
+          const newImageCount = Number(candidate.new_image_count || 0);
+          const newAudioCount = Number(candidate.new_audio_count || 0);
+          const existingImageCount = Number(candidate.already_linked_image_count || 0);
+          const existingAudioCount = Number(candidate.already_linked_audio_count || 0);
+          const summary = newCount > 0
+            ? `${newCount} new conversation${newCount === 1 ? '' : 's'} available for import`
+            : 'No new conversations to import';
+          return `<div><strong>${escapeHtml(candidate.label)}</strong> — ${summary}; ${alreadyCount} already ingested; ${newImageCount} new images (${existingImageCount} already linked); ${newAudioCount} new audio (${existingAudioCount} already linked)<br><code>${escapeHtml(candidate.path)}</code></div>`;
+        }).join("");
+      }
+
+      async function refreshImportCandidates() {
+        discoverImportsButton.disabled = true;
+        importNoteEl.textContent = 'Scanning Downloads for exports…';
+        try {
+          const response = await fetch('/api/import/discover');
+          const payload = await response.json();
+          if (!response.ok) throw new Error(payload.error || 'Failed to discover import candidates.');
+          discoveredImports = Array.isArray(payload.candidates) ? payload.candidates : [];
+          renderImportCandidates(discoveredImports);
+          const newConversationTotal = discoveredImports.reduce((sum, candidate) => sum + Number(candidate.new_conversation_count || 0), 0);
+          const newImageTotal = discoveredImports.reduce((sum, candidate) => sum + Number(candidate.new_image_count || 0), 0);
+          const newAudioTotal = discoveredImports.reduce((sum, candidate) => sum + Number(candidate.new_audio_count || 0), 0);
+          importNoteEl.textContent = discoveredImports.length
+            ? `Found ${discoveredImports.length} export${discoveredImports.length === 1 ? '' : 's'}; ${newConversationTotal} new conversation${newConversationTotal === 1 ? '' : 's'}, ${newImageTotal} new image${newImageTotal === 1 ? '' : 's'}, ${newAudioTotal} new audio file${newAudioTotal === 1 ? '' : 's'} available across them.`
+            : 'No ChatGPT exports found in the default Downloads locations.';
+        } catch (error) {
+          importNoteEl.textContent = error.message;
+          importResultsEl.textContent = '';
+        } finally {
+          discoverImportsButton.disabled = false;
+        }
+      }
+
+      async function runImports() {
+        runImportsButton.disabled = true;
+        importNoteEl.textContent = 'Importing archives…';
+        try {
+          const selectedPaths = discoveredImports
+            .filter((candidate) => Number(candidate.new_conversation_count || 0) > 0)
+            .map((candidate) => candidate.path);
+          if (selectedPaths.length === 0) {
+            importNoteEl.textContent = 'Nothing new to import.';
+            return;
+          }
+
+          const response = await fetch('/api/import/run', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              archive_paths: selectedPaths,
+            }),
+          });
+          const payload = await response.json();
+          if (!response.ok) throw new Error(payload.error || 'Import failed.');
+
+          const results = Array.isArray(payload.results) ? payload.results : [];
+          importResultsEl.innerHTML = results.map((result) => {
+            if (result.error) {
+              return `<div><strong>${escapeHtml(result.label || result.path || 'archive')}</strong>: ${escapeHtml(result.error)}</div>`;
+            }
+
+            return `<div><strong>${escapeHtml(result.label)}</strong> — imported ${result.imported_conversations || 0} conversations into <code>${escapeHtml(result.output_archive || '')}</code>; linked ${result.linked_images || 0} images and ${result.linked_audio || 0} audio</div>`;
+          }).join("");
+
+          importNoteEl.textContent = 'Import complete.';
+          await refreshSystemStatus();
+          await refreshImportCandidates();
+        } catch (error) {
+          importNoteEl.textContent = error.message;
+        } finally {
+          runImportsButton.disabled = false;
+        }
+      }
+
+      async function pollJob(jobId, query, index) {
+        try {
+          const response = await fetch(`/api/search/status?id=${encodeURIComponent(jobId)}`);
+          const payload = await response.json();
+          if (!response.ok) throw new Error(payload.error || 'Search failed.');
+          if (activeJobId !== jobId) return;
+
+          if (payload.state === 'running') {
+            const percent = Math.floor((payload.progress || 0) * 100);
+            setStatus(`Searching… ${percent}%`);
+            setProgress(payload.progress, `${percent}% scanned • ${payload.scanned_chats} chats checked • ${payload.matched_count} matches found across ${payload.archive_count || 0} archives`);
+            pollTimer = window.setTimeout(() => pollJob(jobId, query, index), 180);
+            return;
+          }
+
+          stopPolling();
+          if (payload.state === 'error') throw new Error(payload.error || 'Search failed.');
+
+          setProgress(1, `100% scanned • ${payload.scanned_chats} chats checked • ${payload.total || 0} matches found across ${payload.archive_count || 0} archives`);
+          if (!payload.result) {
+            setStatus('No matching assistant message found.');
+            resultEl.innerHTML = '<section class="empty">No transcript to display.</section>';
+            return;
+          }
+
+          setStatus(`${payload.total} match${payload.total === 1 ? '' : 'es'} found across ${payload.archive_count || 0} archives.`);
+          resultEl.innerHTML = renderTranscript(payload.result, payload.total, index, query, payload.navigation_groups || []);
+          if (!payload.result.view_mode) {
+            const targetBody = payload.result.node_id
+              ? resultEl.querySelector(`#message-${CSS.escape(payload.result.node_id)} .markdown-body`)
+              : null;
+            if (targetBody) {
+              highlightQueryInElement(targetBody, query);
+            }
+          }
+          scrollToRenderedTarget();
+        } catch (error) {
+          stopPolling();
+          setStatus(error.message, true);
+          setProgress(0, '', false);
+          resultEl.innerHTML = '<section class="empty">No transcript to display.</section>';
+        } finally {
+          button.disabled = false;
+        }
+      }
+
+      async function loadSearch(query, index = 1, pushState = true) {
+        if (!query) {
+          setStatus('Enter a search string.');
+          setProgress(0, '', false);
+          resultEl.innerHTML = '';
+          return;
+        }
+
+        stopPolling();
+        activeJobId = null;
+        button.disabled = true;
+        setStatus('Starting search…');
+        setProgress(0, '0% scanned • 0 chats checked • 0 matches found');
+        resultEl.innerHTML = '';
+
+        try {
+          const response = await fetch(`/api/search/start?q=${encodeURIComponent(query)}&index=${index}`);
+          const payload = await response.json();
+          if (!response.ok) throw new Error(payload.error || 'Search failed.');
+
+          if (pushState) {
+            const nextUrl = new URL(window.location.href);
+            nextUrl.searchParams.set('q', query);
+            nextUrl.searchParams.set('index', String(index));
+            history.pushState({ query, index }, '', nextUrl);
+          }
+
+          activeJobId = payload.job_id;
+          pollJob(payload.job_id, query, index);
+        } catch (error) {
+          setStatus(error.message, true);
+          setProgress(0, '', false);
+          resultEl.innerHTML = '<section class="empty">No transcript to display.</section>';
+          button.disabled = false;
+        }
+      }
+
+      form.addEventListener('submit', (event) => {
+        event.preventDefault();
+        loadSearch(input.value.trim(), 1, true);
+      });
+
+      discoverImportsButton.addEventListener('click', () => {
+        refreshImportCandidates();
+      });
+
+      runImportsButton.addEventListener('click', () => {
+        runImports();
+      });
+
+      scrollTopButton.addEventListener('click', () => {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      });
+
+      resultEl.addEventListener('mouseover', (event) => {
+        const link = event.target.closest('.occurrence-link[data-group-start][data-group-end]');
+        if (!link) return;
+        const start = Number.parseInt(link.dataset.groupStart || '0', 10);
+        const end = Number.parseInt(link.dataset.groupEnd || '0', 10);
+        if (!Number.isFinite(start) || !Number.isFinite(end) || start <= 0 || end < start) return;
+        for (const item of resultEl.querySelectorAll('.occurrence-link')) {
+          const idx = Number.parseInt(item.dataset.index || '0', 10);
+          item.classList.toggle('group-hover', Number.isFinite(idx) && idx >= start && idx <= end);
+        }
+      });
+
+      resultEl.addEventListener('mouseout', (event) => {
+        const link = event.target.closest('.occurrence-link[data-group-start][data-group-end]');
+        if (!link) return;
+        const related = event.relatedTarget;
+        if (related && link.parentElement && link.parentElement.contains(related)) return;
+        for (const item of resultEl.querySelectorAll('.occurrence-link.group-hover')) {
+          item.classList.remove('group-hover');
+        }
+      });
+
+      resultEl.addEventListener('click', (event) => {
+        const link = event.target.closest('.occurrence-link');
+        if (link) {
+          event.preventDefault();
+          const index = Number.parseInt(link.dataset.index || '1', 10);
+          loadSearch(input.value.trim(), index, true);
+          return;
+        }
+
+        const expandButton = event.target.closest('.message-expand');
+        if (!expandButton) return;
+        event.preventDefault();
+        const targetId = expandButton.dataset.target || '';
+        const bodyEl = targetId ? document.getElementById(targetId) : null;
+        if (!bodyEl) return;
+
+        const expanded = bodyEl.dataset.expanded === 'true';
+        if (expanded) {
+          const previewBody = bodyEl.dataset.previewBody || '';
+          bodyEl.innerHTML = `<p>${escapeHtml(previewBody)}</p>`;
+          bodyEl.dataset.expanded = 'false';
+          expandButton.textContent = 'Expand';
+        } else {
+          const fullBody = bodyEl.dataset.fullBody || '';
+          bodyEl.innerHTML = renderRichBody(fullBody);
+          bodyEl.dataset.expanded = 'true';
+          expandButton.textContent = 'Collapse';
+        }
+      });
+
+      window.addEventListener('popstate', () => {
+        const params = new URLSearchParams(window.location.search);
+        const query = params.get('q') || '';
+        const index = Number.parseInt(params.get('index') || '1', 10);
+        input.value = query;
+        if (query) {
+          loadSearch(query, index, false);
+        } else {
+          stopPolling();
+          setStatus('Enter a search string.');
+          setProgress(0, '', false);
+          resultEl.innerHTML = '';
+        }
+      });
+
+      compactAssistantToggle.checked = compactAssistantEnabled();
+      compactAssistantToggle.addEventListener('change', () => {
+        setCookie(compactAssistantCookie, compactAssistantToggle.checked ? '1' : '0');
+        const params = new URLSearchParams(window.location.search);
+        const query = params.get('q') || '';
+        if (query) {
+          const index = Number.parseInt(params.get('index') || '1', 10);
+          loadSearch(query, index, false);
+        }
+      });
+
+      const initialParams = new URLSearchParams(window.location.search);
+      const initialQuery = initialParams.get('q') || '';
+      const initialIndex = Number.parseInt(initialParams.get('index') || '1', 10);
+      if (initialQuery) {
+        input.value = initialQuery;
+        loadSearch(initialQuery, initialIndex, false);
+      } else {
+        setStatus('Enter a search string.');
+        setProgress(0, '', false);
+      }
+
+      refreshSystemStatus();
+      refreshImportCandidates();
+      window.setInterval(() => {
+        refreshImportCandidates();
+      }, 60000);
+    </script>
+  </body>
+</html>

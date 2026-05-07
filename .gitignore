@@ -1,0 +1,15 @@
+.DS_Store
+
+chats/*
+!chats/.gitkeep
+
+assets/*
+!assets/.gitkeep
+!assets/images/
+!assets/audio/
+
+assets/images/*
+!assets/images/.gitkeep
+
+assets/audio/*
+!assets/audio/.gitkeep
