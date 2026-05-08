@@ -1,5 +1,8 @@
 .DS_Store
 
+imports/*
+!imports/.gitkeep
+
 chats/*
 !chats/.gitkeep
 
@@ -7,9 +10,13 @@ assets/*
 !assets/.gitkeep
 !assets/images/
 !assets/audio/
+!assets/documents/
 
 assets/images/*
 !assets/images/.gitkeep
 
 assets/audio/*
 !assets/audio/.gitkeep
+
+assets/documents/*
+!assets/documents/.gitkeep

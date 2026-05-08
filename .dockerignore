@@ -2,4 +2,6 @@
 .DS_Store
 chats/*
 assets/*
+imports/*
+imports/.extracted/*
 node_modules

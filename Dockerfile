@@ -2,10 +2,9 @@ FROM node:22-alpine
 
 WORKDIR /app
 
-COPY README.md ./README.md
 COPY web ./web
 
-RUN mkdir -p /data/chats /data/assets/images /data/assets/audio /imports
+RUN mkdir -p /data/chats /data/assets/images /data/assets/audio /data/assets/documents /imports
 
 ENV HOST=0.0.0.0
 ENV PORT=4312

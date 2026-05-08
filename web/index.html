@@ -80,6 +80,7 @@
       .attachment-media.target-attachment { outline: 2px solid #111; outline-offset: 3px; scroll-margin-top: 24px; }
       .attachment-media img { display: block; width: 100%; height: auto; border: 1px solid #d8d8d8; }
       .attachment-media audio { width: 100%; max-width: 100%; }
+      .attachment-media.document-attachment { max-width: min(30%, 260px); padding: 10px; border: 1px solid #d8d8d8; background: #f7f7f7; }
       .attachment-caption { margin-top: 6px; font-size: 0.88rem; color: #333; }
       .attachment-id { margin-top: 4px; font-size: 0.72rem; color: #555; word-break: break-all; }
       .missing-attachment { padding: 10px; border: 1px solid #d8d8d8; background: #f7f7f7; font-size: 0.9rem; }
@@ -125,7 +126,7 @@
           <button id="discover-imports-button" type="button">Discover exports</button>
           <button id="run-imports-button" type="button">Import discovered</button>
         </div>
-        <div id="import-note" class="system-note">Scans common Downloads folders for ChatGPT exports with <code>conversations.json</code>.</div>
+        <div id="import-note" class="system-note">Scans configured import roots for ChatGPT exports with <code>conversations.json</code>.</div>
         <div id="import-results" class="system-note"></div>
       </section>
 
@@ -172,8 +173,11 @@
       const previewLimit = 500;
       const compactAssistantCookie = "compact_assistant_answers";
       let pollTimer = null;
+      let importPollTimer = null;
       let activeJobId = null;
+      let activeImportJobId = null;
       let discoveredImports = [];
+      let currentImportRoots = [];
 
       function escapeHtml(value) {
         return String(value)
@@ -356,6 +360,13 @@
         }
       }
 
+      function stopImportPolling() {
+        if (importPollTimer) {
+          window.clearTimeout(importPollTimer);
+          importPollTimer = null;
+        }
+      }
+
       function setProgress(progress, label, visible = true) {
         if (!visible) {
           progressEl.hidden = true;
@@ -449,6 +460,13 @@
                 return `<figure class="attachment-media${isTargetAttachment ? ' target-attachment' : ''}" ${isTargetAttachment ? 'data-target-attachment="true"' : ''}><div class="missing-attachment">Audio ${escapeHtml(attachment.asset_id || "[unknown]")} referenced here is not included in your export</div>${assetIdHtml}</figure>`;
               }
               return `<figure class="attachment-media${isTargetAttachment ? ' target-attachment' : ''}" ${isTargetAttachment ? 'data-target-attachment="true"' : ''}><audio controls preload="metadata" src="${escapeHtml(attachment.url || "")}"></audio>${assetIdHtml}</figure>`;
+            }
+
+            if (attachment.kind === "document") {
+              if (attachment.missing) {
+                return `<figure class="attachment-media document-attachment${isTargetAttachment ? ' target-attachment' : ''}" ${isTargetAttachment ? 'data-target-attachment="true"' : ''}><div class="missing-attachment">Document ${escapeHtml(attachment.asset_id || "[unknown]")} referenced here is not included in your export</div>${assetIdHtml}</figure>`;
+              }
+              return `<figure class="attachment-media document-attachment${isTargetAttachment ? ' target-attachment' : ''}" ${isTargetAttachment ? 'data-target-attachment="true"' : ''}><p class="attachment-caption"><a href="${escapeHtml(attachment.url || "")}" target="_blank" rel="noreferrer">Open PDF</a></p>${assetIdHtml}</figure>`;
             }
 
             if (attachment.missing) {
@@ -549,8 +567,12 @@
           const response = await fetch('/api/system/status');
           const payload = await response.json();
           if (!response.ok) throw new Error(payload.error || 'Failed to load archive status.');
+          currentImportRoots = Array.isArray(payload.import_roots) ? payload.import_roots : [];
           archiveCountEl.textContent = `${payload.archive_count} archive${payload.archive_count === 1 ? '' : 's'} discovered`;
-          systemNoteEl.innerHTML = `<div><strong>Chats directory:</strong> <code>${escapeHtml(payload.chats_dir)}</code></div><div><strong>Assets:</strong> ${payload.image_asset_count || 0} images, ${payload.audio_asset_count || 0} audio</div>`;
+          const importRootsMarkup = currentImportRoots.length
+            ? currentImportRoots.map((root) => `<code>${escapeHtml(root)}</code>`).join(', ')
+            : 'None configured';
+          systemNoteEl.innerHTML = `<div><strong>Chats directory:</strong> <code>${escapeHtml(payload.chats_dir)}</code></div><div><strong>Import roots:</strong> ${importRootsMarkup}</div><div><strong>Assets:</strong> ${payload.image_asset_count || 0} images, ${payload.audio_asset_count || 0} audio, ${payload.document_asset_count || 0} documents</div>`;
         } catch (error) {
           archiveCountEl.textContent = error.message;
           systemNoteEl.textContent = '';
@@ -572,18 +594,52 @@
           const alreadyCount = Number(candidate.already_ingested_count || 0);
           const newImageCount = Number(candidate.new_image_count || 0);
           const newAudioCount = Number(candidate.new_audio_count || 0);
-          const existingImageCount = Number(candidate.already_linked_image_count || 0);
-          const existingAudioCount = Number(candidate.already_linked_audio_count || 0);
+          const newDocumentCount = Number(candidate.new_document_count || 0);
+          const existingImageCount = Number(candidate.already_imported_image_count || 0);
+          const existingAudioCount = Number(candidate.already_imported_audio_count || 0);
+          const existingDocumentCount = Number(candidate.already_imported_document_count || 0);
           const summary = newCount > 0
             ? `${newCount} new conversation${newCount === 1 ? '' : 's'} available for import`
             : 'No new conversations to import';
-          return `<div><strong>${escapeHtml(candidate.label)}</strong> — ${summary}; ${alreadyCount} already ingested; ${newImageCount} new images (${existingImageCount} already linked); ${newAudioCount} new audio (${existingAudioCount} already linked)<br><code>${escapeHtml(candidate.path)}</code></div>`;
+          const sourcePath = candidate.source_path || candidate.path;
+          return `<div><strong>${escapeHtml(candidate.label)}</strong> — ${summary}; ${alreadyCount} already ingested; ${newImageCount} new images (${existingImageCount} already imported); ${newAudioCount} new audio (${existingAudioCount} already imported); ${newDocumentCount} new documents (${existingDocumentCount} already imported)<br><code>${escapeHtml(sourcePath)}</code></div>`;
         }).join("");
+      }
+
+      function renderImportJob(job) {
+        const archives = Array.isArray(job.archives) ? job.archives : [];
+        const summary = job.summary || {};
+        importResultsEl.innerHTML = archives.map((archive) => {
+          const counts = [
+            Number.isFinite(archive.result?.imported_conversations) ? `${archive.result.imported_conversations} imported conversations` : "",
+            Number.isFinite(archive.result?.imported_message_count) ? `${archive.result.imported_message_count} imported messages` : "",
+            Number.isFinite(archive.result?.copied_images) ? `${archive.result.copied_images} images` : "",
+            Number.isFinite(archive.result?.copied_audio) ? `${archive.result.copied_audio} audio` : "",
+            Number.isFinite(archive.result?.copied_documents) ? `${archive.result.copied_documents} documents` : "",
+          ].filter(Boolean).join(" • ");
+          return `<div><strong>${escapeHtml(archive.label || archive.path || 'archive')}</strong> — <code>${escapeHtml(archive.stage || archive.state || 'pending')}</code>${archive.detail ? ` — ${escapeHtml(archive.detail)}` : ""}${counts ? `<br>${escapeHtml(counts)}` : ""}</div>`;
+        }).join("");
+
+        const completed = Number(job.completed_archives || 0);
+        const total = Number(job.total_archives || 0);
+        const importedConversations = Number(summary.imported_conversations || 0);
+        const importedMessages = Number(summary.imported_message_count || 0);
+        const copiedImages = Number(summary.copied_images || 0);
+        const copiedAudio = Number(summary.copied_audio || 0);
+        const copiedDocuments = Number(summary.copied_documents || 0);
+
+        if (job.state === 'complete') {
+          importNoteEl.textContent = `Import complete: ${completed}/${total} archives processed; ${importedConversations} conversations and ${importedMessages} messages imported; ${copiedImages} images, ${copiedAudio} audio, ${copiedDocuments} documents copied.`;
+          return;
+        }
+
+        importNoteEl.textContent = `Importing ${completed}/${total} archives… ${importedConversations} conversations and ${importedMessages} messages imported so far; ${copiedImages} images, ${copiedAudio} audio, ${copiedDocuments} documents copied.`;
       }
 
       async function refreshImportCandidates() {
         discoverImportsButton.disabled = true;
-        importNoteEl.textContent = 'Scanning Downloads for exports…';
+        const rootsLabel = currentImportRoots.length ? currentImportRoots.join(', ') : 'configured import roots';
+        importNoteEl.textContent = `Scanning ${rootsLabel} for exports…`;
         try {
           const response = await fetch('/api/import/discover');
           const payload = await response.json();
@@ -593,9 +649,10 @@
           const newConversationTotal = discoveredImports.reduce((sum, candidate) => sum + Number(candidate.new_conversation_count || 0), 0);
           const newImageTotal = discoveredImports.reduce((sum, candidate) => sum + Number(candidate.new_image_count || 0), 0);
           const newAudioTotal = discoveredImports.reduce((sum, candidate) => sum + Number(candidate.new_audio_count || 0), 0);
+          const newDocumentTotal = discoveredImports.reduce((sum, candidate) => sum + Number(candidate.new_document_count || 0), 0);
           importNoteEl.textContent = discoveredImports.length
-            ? `Found ${discoveredImports.length} export${discoveredImports.length === 1 ? '' : 's'}; ${newConversationTotal} new conversation${newConversationTotal === 1 ? '' : 's'}, ${newImageTotal} new image${newImageTotal === 1 ? '' : 's'}, ${newAudioTotal} new audio file${newAudioTotal === 1 ? '' : 's'} available across them.`
-            : 'No ChatGPT exports found in the default Downloads locations.';
+            ? `Found ${discoveredImports.length} export${discoveredImports.length === 1 ? '' : 's'}; ${newConversationTotal} new conversation${newConversationTotal === 1 ? '' : 's'}, ${newImageTotal} new image${newImageTotal === 1 ? '' : 's'}, ${newAudioTotal} new audio file${newAudioTotal === 1 ? '' : 's'}, ${newDocumentTotal} new document${newDocumentTotal === 1 ? '' : 's'} available across them.`
+            : `No ChatGPT exports found in ${rootsLabel}.`;
         } catch (error) {
           importNoteEl.textContent = error.message;
           importResultsEl.textContent = '';
@@ -608,15 +665,23 @@
         runImportsButton.disabled = true;
         importNoteEl.textContent = 'Importing archives…';
         try {
+          stopImportPolling();
+          activeImportJobId = null;
           const selectedPaths = discoveredImports
-            .filter((candidate) => Number(candidate.new_conversation_count || 0) > 0)
+            .filter((candidate) =>
+              Number(candidate.new_conversation_count || 0) > 0 ||
+              Number(candidate.new_image_count || 0) > 0 ||
+              Number(candidate.new_audio_count || 0) > 0 ||
+              Number(candidate.new_document_count || 0) > 0
+            )
             .map((candidate) => candidate.path);
           if (selectedPaths.length === 0) {
             importNoteEl.textContent = 'Nothing new to import.';
+            runImportsButton.disabled = false;
             return;
           }
 
-          const response = await fetch('/api/import/run', {
+          const response = await fetch('/api/import/start', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -625,23 +690,37 @@
           });
           const payload = await response.json();
           if (!response.ok) throw new Error(payload.error || 'Import failed.');
+          activeImportJobId = payload.job_id;
+          pollImportJob(payload.job_id);
+        } catch (error) {
+          importNoteEl.textContent = error.message;
+          runImportsButton.disabled = false;
+        }
+      }
 
-          const results = Array.isArray(payload.results) ? payload.results : [];
-          importResultsEl.innerHTML = results.map((result) => {
-            if (result.error) {
-              return `<div><strong>${escapeHtml(result.label || result.path || 'archive')}</strong>: ${escapeHtml(result.error)}</div>`;
-            }
+      async function pollImportJob(jobId) {
+        try {
+          const response = await fetch(`/api/import/status?id=${encodeURIComponent(jobId)}`);
+          const payload = await response.json();
+          if (!response.ok) throw new Error(payload.error || 'Import failed.');
+          if (activeImportJobId !== jobId) return;
 
-            return `<div><strong>${escapeHtml(result.label)}</strong> — imported ${result.imported_conversations || 0} conversations into <code>${escapeHtml(result.output_archive || '')}</code>; linked ${result.linked_images || 0} images and ${result.linked_audio || 0} audio</div>`;
-          }).join("");
+          renderImportJob(payload);
 
-          importNoteEl.textContent = 'Import complete.';
+          if (payload.state === 'running') {
+            importPollTimer = window.setTimeout(() => pollImportJob(jobId), 220);
+            return;
+          }
+
+          stopImportPolling();
+          runImportsButton.disabled = false;
+          if (payload.state === 'error') throw new Error(payload.error || 'Import failed.');
           await refreshSystemStatus();
           await refreshImportCandidates();
         } catch (error) {
-          importNoteEl.textContent = error.message;
-        } finally {
+          stopImportPolling();
           runImportsButton.disabled = false;
+          importNoteEl.textContent = error.message;
         }
       }
 

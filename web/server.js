@@ -3,7 +3,7 @@ const fs = require("fs");
 const path = require("path");
 const readline = require("readline");
 const crypto = require("crypto");
-const os = require("os");
+const { execFile } = require("child_process");
 
 const host = process.env.HOST || "127.0.0.1";
 const port = process.env.PORT || 4312;
@@ -12,10 +12,14 @@ const chatsDir = process.env.CHATS_DIR ? path.resolve(process.env.CHATS_DIR) : p
 const assetsDir = process.env.ASSETS_DIR ? path.resolve(process.env.ASSETS_DIR) : path.resolve(rootDir, "..", "assets");
 const imageAssetsDir = path.join(assetsDir, "images");
 const audioAssetsDir = path.join(assetsDir, "audio");
+const documentAssetsDir = path.join(assetsDir, "documents");
 const jobs = new Map();
+const importJobs = new Map();
 const JOB_TTL_MS = 30 * 60 * 1000;
 const IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp", ".svg", ".tif", ".tiff"]);
 const AUDIO_EXTENSIONS = new Set([".wav", ".mp3", ".m4a", ".aac", ".ogg", ".flac", ".webm"]);
+const DOCUMENT_EXTENSIONS = new Set([".pdf"]);
+const ARCHIVE_EXTENSIONS = [".zip", ".rar", ".tar", ".tgz", ".tar.gz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".7z"];
 let assetIndexPromise = null;
 
 function sendJson(res, statusCode, payload) {
@@ -48,6 +52,18 @@ async function pathExists(filePath) {
 
 async function ensureDir(dirPath) {
   await fs.promises.mkdir(dirPath, { recursive: true });
+}
+
+function execFileAsync(command, args, options = {}) {
+  return new Promise((resolve, reject) => {
+    execFile(command, args, options, (error, stdout, stderr) => {
+      if (error) {
+        reject(new Error(stderr || stdout || error.message));
+        return;
+      }
+      resolve({ stdout, stderr });
+    });
+  });
 }
 
 async function discoverArchives() {
@@ -91,6 +107,11 @@ function cleanupJobs() {
       jobs.delete(id);
     }
   }
+  for (const [id, job] of importJobs.entries()) {
+    if (job.createdAt < cutoff) {
+      importJobs.delete(id);
+    }
+  }
 }
 
 function slugify(value) {
@@ -99,6 +120,27 @@ function slugify(value) {
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 80) || "archive";
+}
+
+function extractedArchiveDir(zipPath) {
+  const archiveBase = archiveStem(path.basename(zipPath));
+  const digest = crypto.createHash("sha1").update(zipPath).digest("hex").slice(0, 8);
+  return path.join(path.dirname(zipPath), ".extracted", `${slugify(archiveBase)}-${digest}`);
+}
+
+function archiveStem(filename) {
+  const lower = filename.toLowerCase();
+  for (const ext of ARCHIVE_EXTENSIONS.sort((a, b) => b.length - a.length)) {
+    if (lower.endsWith(ext)) {
+      return filename.slice(0, filename.length - ext.length);
+    }
+  }
+  return filename.replace(/\.[^.]+$/, "");
+}
+
+function isSupportedArchiveFile(filename) {
+  const lower = String(filename || "").toLowerCase();
+  return ARCHIVE_EXTENSIONS.some((ext) => lower.endsWith(ext));
 }
 
 function formatBytes(size) {
@@ -147,6 +189,10 @@ function mediaFallbackLabel(part, resolvedAsset) {
     return `Audio ${assetId || "[unknown]"} referenced here is not included in your export${suffix}`;
   }
 
+  if (resolvedAsset?.kind === "document") {
+    return `Document ${assetId || "[unknown]"} referenced here is not included in your export${suffix}`;
+  }
+
   return `Attachment ${assetId || "[unknown]"} referenced here is not included in your export${suffix}`;
 }
 
@@ -162,6 +208,9 @@ function detectAssetKind(part, resolvedAsset) {
   const filename = typeof resolvedAsset?.filename === "string" ? resolvedAsset.filename.toLowerCase() : "";
   if (/\.(wav|mp3|m4a|aac|ogg|flac|webm)$/i.test(filename)) {
     return "audio";
+  }
+  if (/\.pdf$/i.test(filename)) {
+    return "document";
   }
 
   return "attachment";
@@ -184,6 +233,7 @@ function mimeTypeForExt(ext) {
     case ".ogg": return "audio/ogg";
     case ".flac": return "audio/flac";
     case ".webm": return "audio/webm";
+    case ".pdf": return "application/pdf";
     default: return "application/octet-stream";
   }
 }
@@ -196,6 +246,9 @@ function classifyAssetFile(filePath) {
   if (AUDIO_EXTENSIONS.has(ext)) {
     return "audio";
   }
+  if (DOCUMENT_EXTENSIONS.has(ext)) {
+    return "document";
+  }
   return "";
 }
 
@@ -206,7 +259,7 @@ async function discoverAssetFiles(dirPath, kind) {
 
   const entries = await fs.promises.readdir(dirPath, { withFileTypes: true });
   return entries
-    .filter((entry) => entry.isFile() || entry.isSymbolicLink())
+    .filter((entry) => entry.isFile())
     .map((entry) => {
       const assetIdMatch = entry.name.match(/^(file[-_][A-Za-z0-9]+)(?:[-.].*)?$/);
       if (!assetIdMatch) {
@@ -247,11 +300,12 @@ async function* walkFiles(dirPath) {
 async function readExistingAssetBasenames() {
   const imageNames = new Set();
   const audioNames = new Set();
+  const documentNames = new Set();
 
   if (await pathExists(imageAssetsDir)) {
     const entries = await fs.promises.readdir(imageAssetsDir, { withFileTypes: true });
     for (const entry of entries) {
-      if (entry.isFile() || entry.isSymbolicLink()) {
+      if (entry.isFile()) {
         imageNames.add(entry.name);
       }
     }
@@ -260,13 +314,22 @@ async function readExistingAssetBasenames() {
   if (await pathExists(audioAssetsDir)) {
     const entries = await fs.promises.readdir(audioAssetsDir, { withFileTypes: true });
     for (const entry of entries) {
-      if (entry.isFile() || entry.isSymbolicLink()) {
+      if (entry.isFile()) {
         audioNames.add(entry.name);
       }
     }
   }
 
-  return { imageNames, audioNames };
+  if (await pathExists(documentAssetsDir)) {
+    const entries = await fs.promises.readdir(documentAssetsDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.isFile()) {
+        documentNames.add(entry.name);
+      }
+    }
+  }
+
+  return { imageNames, audioNames, documentNames };
 }
 
 function defaultImportRoots() {
@@ -278,11 +341,7 @@ function defaultImportRoots() {
       .map((value) => path.resolve(value));
   }
 
-  const home = os.homedir();
-  return [
-    path.join(home, "Downloads"),
-    path.join(home, "Library", "Mobile Documents", "com~apple~CloudDocs", "Downloads"),
-  ];
+  return [path.resolve(rootDir, "..", "imports")];
 }
 
 async function archiveCandidateInfo(dirPath, existingConversationIds = null, existingAssets = null) {
@@ -307,10 +366,13 @@ async function archiveCandidateInfo(dirPath, existingConversationIds = null, exi
     }
     let imageCount = 0;
     let audioCount = 0;
+    let documentCount = 0;
     let newImageCount = 0;
     let newAudioCount = 0;
+    let newDocumentCount = 0;
     let existingImageCount = 0;
     let existingAudioCount = 0;
+    let existingDocumentCount = 0;
     for await (const filePath of walkFiles(dirPath)) {
       const kind = classifyAssetFile(filePath);
       const basename = path.basename(filePath);
@@ -330,6 +392,14 @@ async function archiveCandidateInfo(dirPath, existingConversationIds = null, exi
           newAudioCount += 1;
         }
       }
+      if (kind === "document") {
+        documentCount += 1;
+        if (existingAssets?.documentNames?.has(basename)) {
+          existingDocumentCount += 1;
+        } else {
+          newDocumentCount += 1;
+        }
+      }
     }
 
     return {
@@ -341,10 +411,13 @@ async function archiveCandidateInfo(dirPath, existingConversationIds = null, exi
       conversations_size_bytes: stats.size,
       image_count: imageCount,
       new_image_count: newImageCount,
-      already_linked_image_count: existingImageCount,
+      already_imported_image_count: existingImageCount,
       audio_count: audioCount,
       new_audio_count: newAudioCount,
-      already_linked_audio_count: existingAudioCount,
+      already_imported_audio_count: existingAudioCount,
+      document_count: documentCount,
+      new_document_count: newDocumentCount,
+      already_imported_document_count: existingDocumentCount,
     };
   } catch (error) {
     return {
@@ -356,12 +429,79 @@ async function archiveCandidateInfo(dirPath, existingConversationIds = null, exi
       already_ingested_count: 0,
       image_count: 0,
       new_image_count: 0,
-      already_linked_image_count: 0,
+      already_imported_image_count: 0,
       audio_count: 0,
       new_audio_count: 0,
-      already_linked_audio_count: 0,
+      already_imported_audio_count: 0,
+      document_count: 0,
+      new_document_count: 0,
+      already_imported_document_count: 0,
     };
   }
+}
+
+async function findConversationContainer(rootDir) {
+  if (await pathExists(path.join(rootDir, "conversations.json"))) {
+    return rootDir;
+  }
+
+  for await (const filePath of walkFiles(rootDir)) {
+    if (path.basename(filePath) === "conversations.json") {
+      return path.dirname(filePath);
+    }
+  }
+
+  return rootDir;
+}
+
+async function ensureExtractedArchive(archivePath) {
+  const targetDir = extractedArchiveDir(archivePath);
+  const markerPath = path.join(targetDir, ".extracted-from-zip");
+  const archiveStats = await fs.promises.stat(archivePath);
+  let shouldExtract = true;
+
+  if (await pathExists(markerPath)) {
+    try {
+      const markerRaw = await fs.promises.readFile(markerPath, "utf8");
+      const marker = JSON.parse(markerRaw);
+      if (
+        marker &&
+        marker.source_path === archivePath &&
+        marker.source_mtime_ms === archiveStats.mtimeMs &&
+        await pathExists(await findConversationContainer(targetDir).then((dir) => path.join(dir, "conversations.json")))
+      ) {
+        shouldExtract = false;
+      }
+    } catch {
+      shouldExtract = true;
+    }
+  }
+
+  if (shouldExtract) {
+    await fs.promises.rm(targetDir, { recursive: true, force: true });
+    await ensureDir(targetDir);
+    const lower = archivePath.toLowerCase();
+    if (lower.endsWith(".zip")) {
+      try {
+        await execFileAsync("ditto", ["-x", "-k", archivePath, targetDir]);
+      } catch (dittoError) {
+        try {
+          await execFileAsync("unzip", ["-oq", archivePath, "-d", targetDir]);
+        } catch (unzipError) {
+          throw new Error(`${dittoError.message}\n${unzipError.message}`);
+        }
+      }
+    } else {
+      await execFileAsync("bsdtar", ["-xf", archivePath, "-C", targetDir]);
+    }
+    await fs.promises.writeFile(markerPath, JSON.stringify({
+      source_path: archivePath,
+      source_mtime_ms: archiveStats.mtimeMs,
+      extracted_at: new Date().toISOString(),
+    }, null, 2));
+  }
+
+  return findConversationContainer(targetDir);
 }
 
 async function discoverImportCandidates() {
@@ -377,11 +517,38 @@ async function discoverImportCandidates() {
 
     const entries = await fs.promises.readdir(root, { withFileTypes: true });
     for (const entry of entries) {
-      if (!entry.isDirectory()) {
+      let dirPath = "";
+      let label = entry.name;
+
+      if (entry.isDirectory()) {
+        dirPath = path.join(root, entry.name);
+      } else if (entry.isFile() && isSupportedArchiveFile(entry.name)) {
+        try {
+          dirPath = await ensureExtractedArchive(path.join(root, entry.name));
+        } catch (error) {
+          candidates.push({
+            path: path.join(root, entry.name),
+            label,
+            error: `Failed to extract zip export: ${error.message}`,
+            conversation_count: 0,
+            new_conversation_count: 0,
+            already_ingested_count: 0,
+            image_count: 0,
+            new_image_count: 0,
+            already_imported_image_count: 0,
+            audio_count: 0,
+            new_audio_count: 0,
+            already_imported_audio_count: 0,
+            document_count: 0,
+            new_document_count: 0,
+            already_imported_document_count: 0,
+          });
+          continue;
+        }
+      } else {
         continue;
       }
 
-      const dirPath = path.join(root, entry.name);
       let realPath;
       try {
         realPath = await fs.promises.realpath(dirPath);
@@ -398,6 +565,9 @@ async function discoverImportCandidates() {
       }
 
       seen.add(realPath);
+      info.label = label;
+      info.source_path = entry.isFile() ? path.join(root, entry.name) : dirPath;
+      info.extracted_path = dirPath;
       candidates.push(info);
     }
   }
@@ -435,14 +605,39 @@ async function readExistingConversationIds() {
   return ids;
 }
 
-async function linkArchiveAssets(archivePath) {
+function countConversationMessages(conversation) {
+  const mapping = conversation && typeof conversation === "object" ? conversation.mapping : null;
+  if (!mapping || typeof mapping !== "object") {
+    return 0;
+  }
+
+  let count = 0;
+  for (const node of Object.values(mapping)) {
+    if (node && node.message) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+async function copyArchiveAssets(archivePath, onStage = null) {
   await ensureDir(imageAssetsDir);
   await ensureDir(audioAssetsDir);
+  await ensureDir(documentAssetsDir);
 
-  let linkedImages = 0;
-  let linkedAudio = 0;
+  let copiedImages = 0;
+  let copiedAudio = 0;
+  let copiedDocuments = 0;
   let skippedImages = 0;
   let skippedAudio = 0;
+  let skippedDocuments = 0;
+
+  if (onStage) {
+    onStage({
+      stage: "copying-assets",
+      detail: "Copying assets into the canonical store",
+    });
+  }
 
   for await (const filePath of walkFiles(archivePath)) {
     const kind = classifyAssetFile(filePath);
@@ -450,22 +645,41 @@ async function linkArchiveAssets(archivePath) {
       continue;
     }
 
-    const destDir = kind === "image" ? imageAssetsDir : audioAssetsDir;
+    const destDir = kind === "image"
+      ? imageAssetsDir
+      : kind === "audio"
+        ? audioAssetsDir
+        : documentAssetsDir;
     const destPath = path.join(destDir, path.basename(filePath));
-    if (await pathExists(destPath)) {
-      if (kind === "image") skippedImages += 1;
-      if (kind === "audio") skippedAudio += 1;
-      continue;
+    const existingEntry = await fs.promises.lstat(destPath).catch(() => null);
+    if (existingEntry) {
+      if (existingEntry.isFile()) {
+        if (kind === "image") skippedImages += 1;
+        if (kind === "audio") skippedAudio += 1;
+        if (kind === "document") skippedDocuments += 1;
+        continue;
+      }
+
+      if (existingEntry.isSymbolicLink()) {
+        await fs.promises.unlink(destPath);
+      } else {
+        if (kind === "image") skippedImages += 1;
+        if (kind === "audio") skippedAudio += 1;
+        if (kind === "document") skippedDocuments += 1;
+        continue;
+      }
     }
 
     try {
-      await fs.promises.symlink(filePath, destPath);
-      if (kind === "image") linkedImages += 1;
-      if (kind === "audio") linkedAudio += 1;
+      await fs.promises.copyFile(filePath, destPath);
+      if (kind === "image") copiedImages += 1;
+      if (kind === "audio") copiedAudio += 1;
+      if (kind === "document") copiedDocuments += 1;
     } catch (error) {
       if (error && error.code === "EEXIST") {
         if (kind === "image") skippedImages += 1;
         if (kind === "audio") skippedAudio += 1;
+        if (kind === "document") skippedDocuments += 1;
         continue;
       }
       throw error;
@@ -473,27 +687,47 @@ async function linkArchiveAssets(archivePath) {
   }
 
   return {
-    linked_images: linkedImages,
-    linked_audio: linkedAudio,
+    copied_images: copiedImages,
+    copied_audio: copiedAudio,
+    copied_documents: copiedDocuments,
     skipped_images: skippedImages,
     skipped_audio: skippedAudio,
+    skipped_documents: skippedDocuments,
   };
 }
 
-async function importArchiveDirectory(archivePath, existingConversationIds) {
+async function importArchiveDirectory(archivePath, existingConversationIds, onStage = null) {
   const conversationsPath = path.join(archivePath, "conversations.json");
+  if (onStage) {
+    onStage({
+      stage: "reading-conversations",
+      detail: "Reading conversations.json",
+    });
+  }
   const raw = await fs.promises.readFile(conversationsPath, "utf8");
   const parsed = JSON.parse(raw);
   const conversations = Array.isArray(parsed) ? parsed : [];
   const newConversations = [];
+  let totalMessageCount = 0;
+  let importedMessageCount = 0;
 
+  if (onStage) {
+    onStage({
+      stage: "matching-conversation-ids",
+      detail: "Matching conversation ids against the current corpus",
+      conversation_count: conversations.length,
+    });
+  }
   for (const conversation of conversations) {
+    const messageCount = countConversationMessages(conversation);
+    totalMessageCount += messageCount;
     const id = conversationIdentity(conversation);
     if (!id || existingConversationIds.has(id)) {
       continue;
     }
     existingConversationIds.add(id);
     newConversations.push(conversation);
+    importedMessageCount += messageCount;
   }
 
   await ensureDir(chatsDir);
@@ -501,19 +735,30 @@ async function importArchiveDirectory(archivePath, existingConversationIds) {
   const outputPath = path.join(chatsDir, outputName);
 
   if (newConversations.length > 0) {
+    if (onStage) {
+      onStage({
+        stage: "writing-ndjson",
+        detail: "Writing imported conversations into canonical NDJSON",
+        imported_conversations: newConversations.length,
+        imported_message_count: importedMessageCount,
+      });
+    }
     const payload = `${newConversations.map((conversation) => JSON.stringify(conversation)).join("\n")}\n`;
     await fs.promises.appendFile(outputPath, payload, "utf8");
   }
 
-  const assetSummary = await linkArchiveAssets(archivePath);
+  const assetSummary = await copyArchiveAssets(archivePath, onStage);
   assetIndexPromise = null;
 
   return {
     path: archivePath,
     label: path.basename(archivePath),
     output_archive: outputName,
+    total_conversations: conversations.length,
     imported_conversations: newConversations.length,
     skipped_conversations: conversations.length - newConversations.length,
+    total_message_count: totalMessageCount,
+    imported_message_count: importedMessageCount,
     ...assetSummary,
   };
 }
@@ -535,13 +780,14 @@ async function readJsonBody(req) {
 async function getAssetIndex() {
   if (!assetIndexPromise) {
     assetIndexPromise = (async () => {
-      const [imageFiles, audioFiles] = await Promise.all([
+      const [imageFiles, audioFiles, documentFiles] = await Promise.all([
         discoverAssetFiles(imageAssetsDir, "image"),
         discoverAssetFiles(audioAssetsDir, "audio"),
+        discoverAssetFiles(documentAssetsDir, "document"),
       ]);
 
       const index = new Map();
-      for (const asset of [...imageFiles, ...audioFiles]) {
+      for (const asset of [...imageFiles, ...audioFiles, ...documentFiles]) {
         if (!index.has(asset.assetId)) {
           index.set(asset.assetId, asset);
         }
@@ -774,16 +1020,41 @@ async function buildSingleMessageTranscript(chat, nodeId, assetIndex) {
     return [];
   }
 
-  const message = await messageData(node.message, assetIndex);
-  const entry = {
-    node_id: node.id || "",
-    role: node.message.author && node.message.author.role ? node.message.author.role : "unknown",
-    body: message.text,
-    attachments: message.attachments,
-    create_time: node.message.create_time ?? null,
-  };
+  const pathNodes = conversationPathToNode(chat, nodeId);
+  const targetRole = node.message.author && node.message.author.role ? node.message.author.role : "unknown";
+  const nodesToRender = [];
 
-  return entry.body || (Array.isArray(entry.attachments) && entry.attachments.length > 0) ? [entry] : [];
+  if (targetRole === "assistant" && pathNodes.length > 1) {
+    for (let index = pathNodes.length - 2; index >= 0; index -= 1) {
+      const candidate = pathNodes[index];
+      if (!candidate || !candidate.message) {
+        continue;
+      }
+
+      const candidateRole = candidate.message.author && candidate.message.author.role ? candidate.message.author.role : "";
+      if (candidateRole !== "user") {
+        continue;
+      }
+
+      nodesToRender.push(candidate);
+      break;
+    }
+  }
+
+  nodesToRender.push(node);
+
+  const transcript = await Promise.all(nodesToRender.map(async (currentNode) => {
+    const message = await messageData(currentNode.message, assetIndex);
+    return {
+      node_id: currentNode.id || "",
+      role: currentNode.message.author && currentNode.message.author.role ? currentNode.message.author.role : "unknown",
+      body: message.text,
+      attachments: message.attachments,
+      create_time: currentNode.message.create_time ?? null,
+    };
+  }));
+
+  return transcript.filter((entry) => entry.body || (Array.isArray(entry.attachments) && entry.attachments.length > 0));
 }
 
 function conversationIdentity(chat) {
@@ -880,6 +1151,115 @@ function serializeJob(job) {
     navigation_groups: job.state === "complete" ? job.navigationGroups : [],
     result: job.state === "complete" ? job.result : null,
   };
+}
+
+function serializeImportJob(job) {
+  return {
+    id: job.id,
+    state: job.state,
+    error: job.error,
+    stage: job.stage,
+    total_archives: job.totalArchives,
+    completed_archives: job.completedArchives,
+    progress: job.totalArchives > 0 ? Math.min(job.completedArchives / job.totalArchives, 1) : 0,
+    current_archive_label: job.currentArchiveLabel,
+    archives: job.archives,
+    summary: job.summary,
+    results: job.state === "complete" ? job.results : [],
+  };
+}
+
+function createImportJob(archiveInfos) {
+  const job = {
+    id: crypto.randomUUID(),
+    state: "running",
+    error: null,
+    stage: "queued",
+    totalArchives: archiveInfos.length,
+    completedArchives: 0,
+    currentArchiveLabel: "",
+    archives: archiveInfos.map((info) => ({
+      path: info.path,
+      label: info.label || path.basename(info.path),
+      source_path: info.source_path || info.path,
+      state: "pending",
+      stage: "pending",
+      detail: "",
+    })),
+    summary: {
+      imported_conversations: 0,
+      imported_message_count: 0,
+      copied_images: 0,
+      copied_audio: 0,
+      copied_documents: 0,
+    },
+    results: [],
+    createdAt: Date.now(),
+  };
+
+  importJobs.set(job.id, job);
+  runImportJob(job, archiveInfos).catch((error) => {
+    job.state = "error";
+    job.error = error.message;
+  });
+  return job;
+}
+
+async function runImportJob(job, archiveInfos) {
+  job.stage = "initializing";
+  const existingConversationIds = await readExistingConversationIds();
+
+  for (let index = 0; index < archiveInfos.length; index += 1) {
+    const archiveInfo = archiveInfos[index];
+    const archiveState = job.archives[index];
+    archiveState.state = "running";
+    archiveState.stage = "starting";
+    archiveState.detail = "Starting import";
+    job.currentArchiveLabel = archiveState.label;
+    job.stage = `processing-${index + 1}`;
+
+    try {
+      const result = await importArchiveDirectory(archiveInfo.path, existingConversationIds, (update) => {
+        archiveState.stage = update.stage || archiveState.stage;
+        archiveState.detail = update.detail || "";
+        if (Number.isFinite(update.conversation_count)) {
+          archiveState.conversation_count = update.conversation_count;
+        }
+        if (Number.isFinite(update.imported_conversations)) {
+          archiveState.imported_conversations = update.imported_conversations;
+        }
+        if (Number.isFinite(update.imported_message_count)) {
+          archiveState.imported_message_count = update.imported_message_count;
+        }
+      });
+
+      archiveState.state = "complete";
+      archiveState.stage = "complete";
+      archiveState.detail = "Import complete";
+      archiveState.result = result;
+      job.results.push(result);
+      job.summary.imported_conversations += Number(result.imported_conversations || 0);
+      job.summary.imported_message_count += Number(result.imported_message_count || 0);
+      job.summary.copied_images += Number(result.copied_images || 0);
+      job.summary.copied_audio += Number(result.copied_audio || 0);
+      job.summary.copied_documents += Number(result.copied_documents || 0);
+    } catch (error) {
+      archiveState.state = "error";
+      archiveState.stage = "error";
+      archiveState.detail = error.message;
+      job.results.push({
+        path: archiveInfo.path,
+        label: archiveState.label,
+        error: error.message,
+      });
+    }
+
+    job.completedArchives += 1;
+  }
+
+  job.state = "complete";
+  job.stage = "complete";
+  job.currentArchiveLabel = "";
 }
 
 async function runSearch(job) {
@@ -1126,18 +1506,23 @@ function handleSearchStatus(res, url) {
 async function handleSystemStatus(res) {
   const archives = await discoverArchives();
   const assetIndex = await getAssetIndex();
+  const importRoots = defaultImportRoots();
   let imageCount = 0;
   let audioCount = 0;
+  let documentCount = 0;
   for (const asset of assetIndex.values()) {
     if (asset.kind === "image") imageCount += 1;
     if (asset.kind === "audio") audioCount += 1;
+    if (asset.kind === "document") documentCount += 1;
   }
   sendJson(res, 200, {
     chats_dir: chatsDir,
     archive_count: archives.length,
     assets_dir: assetsDir,
+    import_roots: importRoots,
     image_asset_count: imageCount,
     audio_asset_count: audioCount,
+    document_asset_count: documentCount,
     archives: archives.map((archive) => ({ archive_id: archive.archive_id, label: archive.label })),
   });
 }
@@ -1147,40 +1532,40 @@ async function handleImportDiscover(res) {
   sendJson(res, 200, { candidates });
 }
 
-async function handleImportRun(req, res) {
+async function handleImportStart(req, res) {
   const body = await readJsonBody(req);
   const requestedPaths = Array.isArray(body.archive_paths) ? body.archive_paths.map((value) => String(value || "")).filter(Boolean) : [];
   const candidates = await discoverImportCandidates();
   const candidateMap = new Map(candidates.map((candidate) => [candidate.path, candidate]));
-  const archivePaths = requestedPaths.length > 0
-    ? requestedPaths.filter((archivePath) => candidateMap.has(archivePath))
-    : candidates.map((candidate) => candidate.path);
+  const selectedCandidates = requestedPaths.length > 0
+    ? requestedPaths.map((archivePath) => candidateMap.get(archivePath)).filter(Boolean)
+    : candidates;
 
-  if (archivePaths.length === 0) {
+  if (selectedCandidates.length === 0) {
     sendJson(res, 400, { error: "No importable archive paths selected." });
     return;
   }
 
-  const existingConversationIds = await readExistingConversationIds();
-  const results = [];
-  for (const archivePath of archivePaths) {
-    try {
-      results.push(await importArchiveDirectory(archivePath, existingConversationIds));
-    } catch (error) {
-      results.push({
-        path: archivePath,
-        label: path.basename(archivePath),
-        error: error.message,
-      });
-    }
+  cleanupJobs();
+  const job = createImportJob(selectedCandidates);
+  sendJson(res, 200, { job_id: job.id });
+}
+
+function handleImportStatus(res, url) {
+  const jobId = url.searchParams.get("id") || "";
+  const job = importJobs.get(jobId);
+  if (!job) {
+    sendJson(res, 404, { error: "Import job not found." });
+    return;
   }
 
-  sendJson(res, 200, { results });
+  sendJson(res, 200, serializeImportJob(job));
 }
 
 async function handleAssetRequest(req, res, pathname) {
   const imagePrefix = "/assets/image/";
   const audioPrefix = "/assets/audio/";
+  const documentPrefix = "/assets/document/";
   let kind = "";
   let filename = "";
 
@@ -1190,6 +1575,9 @@ async function handleAssetRequest(req, res, pathname) {
   } else if (pathname.startsWith(audioPrefix)) {
     kind = "audio";
     filename = decodeURIComponent(pathname.slice(audioPrefix.length));
+  } else if (pathname.startsWith(documentPrefix)) {
+    kind = "document";
+    filename = decodeURIComponent(pathname.slice(documentPrefix.length));
   } else {
     sendJson(res, 404, { error: "Asset not found." });
     return;
@@ -1200,7 +1588,7 @@ async function handleAssetRequest(req, res, pathname) {
     return;
   }
 
-  const baseDir = kind === "image" ? imageAssetsDir : audioAssetsDir;
+  const baseDir = kind === "image" ? imageAssetsDir : kind === "audio" ? audioAssetsDir : documentAssetsDir;
   const filePath = path.join(baseDir, filename);
   if (!(await pathExists(filePath))) {
     sendJson(res, 404, { error: "Asset file not found." });
@@ -1239,8 +1627,13 @@ async function createServer() {
       return;
     }
 
-    if (req.method === "POST" && url.pathname === "/api/import/run") {
-      await handleImportRun(req, res);
+    if (req.method === "POST" && url.pathname === "/api/import/start") {
+      await handleImportStart(req, res);
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/import/status") {
+      handleImportStatus(res, url);
       return;
     }
 

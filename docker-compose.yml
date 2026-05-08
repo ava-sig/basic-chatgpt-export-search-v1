@@ -1,0 +1,15 @@
+services:
+  app:
+    build: .
+    image: ava2016/basic-chatgpt-export-search:v1
+    ports:
+      - "4312:4312"
+    environment:
+      HOST: 0.0.0.0
+      CHATS_DIR: /data/chats
+      ASSETS_DIR: /data/assets
+      IMPORT_ROOTS: /imports
+    volumes:
+      - ./chats:/data/chats
+      - ./assets:/data/assets
+      - ./imports:/imports
