@@ -10,9 +10,12 @@ const port = process.env.PORT || 4312;
 const rootDir = __dirname;
 const chatsDir = process.env.CHATS_DIR ? path.resolve(process.env.CHATS_DIR) : path.resolve(rootDir, "..", "chats");
 const assetsDir = process.env.ASSETS_DIR ? path.resolve(process.env.ASSETS_DIR) : path.resolve(rootDir, "..", "assets");
+const provenanceDir = path.resolve(rootDir, "..", "provenance");
 const imageAssetsDir = path.join(assetsDir, "images");
 const audioAssetsDir = path.join(assetsDir, "audio");
 const documentAssetsDir = path.join(assetsDir, "documents");
+const archiveManifestPath = path.join(provenanceDir, "archives.json");
+const assetManifestPath = path.join(provenanceDir, "assets.json");
 const jobs = new Map();
 const importJobs = new Map();
 const JOB_TTL_MS = 30 * 60 * 1000;
@@ -21,6 +24,10 @@ const AUDIO_EXTENSIONS = new Set([".wav", ".mp3", ".m4a", ".aac", ".ogg", ".flac
 const DOCUMENT_EXTENSIONS = new Set([".pdf"]);
 const ARCHIVE_EXTENSIONS = [".zip", ".rar", ".tar", ".tgz", ".tar.gz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".7z"];
 let assetIndexPromise = null;
+
+function sha1(value) {
+  return crypto.createHash("sha1").update(value).digest("hex");
+}
 
 function sendJson(res, statusCode, payload) {
   res.writeHead(statusCode, { "Content-Type": "application/json; charset=utf-8" });
@@ -52,6 +59,54 @@ async function pathExists(filePath) {
 
 async function ensureDir(dirPath) {
   await fs.promises.mkdir(dirPath, { recursive: true });
+}
+
+async function readJsonFile(filePath, fallback) {
+  try {
+    const raw = await fs.promises.readFile(filePath, "utf8");
+    return JSON.parse(raw);
+  } catch {
+    return fallback;
+  }
+}
+
+async function writeJsonFile(filePath, payload) {
+  await ensureDir(path.dirname(filePath));
+  await fs.promises.writeFile(filePath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+}
+
+async function readArchiveManifest() {
+  const manifest = await readJsonFile(archiveManifestPath, { version: 1, archives: [] });
+  if (!manifest || typeof manifest !== "object" || !Array.isArray(manifest.archives)) {
+    return { version: 1, archives: [] };
+  }
+  return manifest;
+}
+
+async function writeArchiveManifest(manifest) {
+  await writeJsonFile(archiveManifestPath, manifest);
+}
+
+async function readAssetManifest() {
+  const manifest = await readJsonFile(assetManifestPath, { version: 1, assets: [] });
+  if (!manifest || typeof manifest !== "object" || !Array.isArray(manifest.assets)) {
+    return { version: 1, assets: [] };
+  }
+  return manifest;
+}
+
+async function writeAssetManifest(manifest) {
+  await writeJsonFile(assetManifestPath, manifest);
+}
+
+async function hashFile(filePath) {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash("sha1");
+    const stream = fs.createReadStream(filePath);
+    stream.on("data", (chunk) => hash.update(chunk));
+    stream.on("error", reject);
+    stream.on("end", () => resolve(hash.digest("hex")));
+  });
 }
 
 function execFileAsync(command, args, options = {}) {
@@ -165,8 +220,18 @@ function assetPointerId(value) {
   }
 
   const tail = value.includes("://") ? value.split("://").pop() : value;
-  const match = String(tail).match(/^(file_[A-Za-z0-9]+|file-[A-Za-z0-9]+)(?:[-/.?#].*)?$/);
-  return match ? match[1] : "";
+  const normalized = String(tail).trim();
+  const directMatch = normalized.match(/^(file_[A-Za-z0-9]+|file-[A-Za-z0-9]+)(?:[-/.?#].*)?$/);
+  if (directMatch) {
+    return directMatch[1];
+  }
+
+  const pageMatch = normalized.match(/^([0-9a-f]+#(?:file_[A-Za-z0-9]+|file-[A-Za-z0-9]+)#p_\d+\.[A-Za-z0-9]+)(?:-p_\d+\.[A-Za-z0-9]+)?$/i);
+  if (pageMatch) {
+    return pageMatch[1];
+  }
+
+  return "";
 }
 
 function mediaFallbackLabel(part, resolvedAsset) {
@@ -238,6 +303,13 @@ function mimeTypeForExt(ext) {
   }
 }
 
+function assetRouteSegment(kind) {
+  if (kind === "image") return "images";
+  if (kind === "audio") return "audio";
+  if (kind === "document") return "documents";
+  return kind;
+}
+
 function classifyAssetFile(filePath) {
   const ext = path.extname(filePath).toLowerCase();
   if (IMAGE_EXTENSIONS.has(ext)) {
@@ -273,10 +345,37 @@ async function discoverAssetFiles(dirPath, kind) {
         filename: entry.name,
         filePath,
         mimeType: mimeTypeForExt(path.extname(entry.name)),
-        url: `/assets/${kind}/${encodeURIComponent(entry.name)}`,
+        url: `/assets/${assetRouteSegment(kind)}/${encodeURIComponent(entry.name)}`,
       };
     })
     .filter(Boolean);
+}
+
+async function seedManifestIndexFromDisk(manifestByKey) {
+  const diskAssets = [
+    ...(await discoverAssetFiles(imageAssetsDir, "image")),
+    ...(await discoverAssetFiles(audioAssetsDir, "audio")),
+    ...(await discoverAssetFiles(documentAssetsDir, "document")),
+  ];
+
+  for (const asset of diskAssets) {
+    if (!asset || !asset.assetId || manifestByKey.has(asset.assetId)) {
+      continue;
+    }
+    manifestByKey.set(asset.assetId, {
+      asset_uuid: "",
+      asset_key: asset.assetId,
+      asset_id: asset.assetId.startsWith("file") ? asset.assetId : "",
+      kind: asset.kind,
+      source_filename: asset.filename,
+      stored_filename: asset.filename,
+      stored_path: asset.filePath,
+      mime_type: asset.mimeType,
+      content_sha1: "",
+      sources: [],
+      legacy: true,
+    });
+  }
 }
 
 async function* walkFiles(dirPath) {
@@ -301,12 +400,19 @@ async function readExistingAssetBasenames() {
   const imageNames = new Set();
   const audioNames = new Set();
   const documentNames = new Set();
+  const imageKeys = new Set();
+  const audioKeys = new Set();
+  const documentKeys = new Set();
 
   if (await pathExists(imageAssetsDir)) {
     const entries = await fs.promises.readdir(imageAssetsDir, { withFileTypes: true });
     for (const entry of entries) {
       if (entry.isFile()) {
         imageNames.add(entry.name);
+        const assetKey = assetPointerId(entry.name);
+        if (assetKey) {
+          imageKeys.add(assetKey);
+        }
       }
     }
   }
@@ -316,6 +422,10 @@ async function readExistingAssetBasenames() {
     for (const entry of entries) {
       if (entry.isFile()) {
         audioNames.add(entry.name);
+        const assetKey = assetPointerId(entry.name);
+        if (assetKey) {
+          audioKeys.add(assetKey);
+        }
       }
     }
   }
@@ -325,11 +435,25 @@ async function readExistingAssetBasenames() {
     for (const entry of entries) {
       if (entry.isFile()) {
         documentNames.add(entry.name);
+        const assetKey = assetPointerId(entry.name);
+        if (assetKey) {
+          documentKeys.add(assetKey);
+        }
       }
     }
   }
 
-  return { imageNames, audioNames, documentNames };
+  const manifest = await readAssetManifest();
+  for (const asset of manifest.assets) {
+    if (!asset || typeof asset !== "object") {
+      continue;
+    }
+    if (asset.kind === "image" && asset.asset_key) imageKeys.add(asset.asset_key);
+    if (asset.kind === "audio" && asset.asset_key) audioKeys.add(asset.asset_key);
+    if (asset.kind === "document" && asset.asset_key) documentKeys.add(asset.asset_key);
+  }
+
+  return { imageNames, audioNames, documentNames, imageKeys, audioKeys, documentKeys };
 }
 
 function defaultImportRoots() {
@@ -355,6 +479,7 @@ async function archiveCandidateInfo(dirPath, existingConversationIds = null, exi
     const raw = await fs.promises.readFile(conversationsPath, "utf8");
     const parsed = JSON.parse(raw);
     const conversations = Array.isArray(parsed) ? parsed : [];
+    const archiveFingerprint = sha1(raw).slice(0, 12);
     let alreadyIngestedCount = 0;
     if (existingConversationIds) {
       for (const conversation of conversations) {
@@ -376,9 +501,10 @@ async function archiveCandidateInfo(dirPath, existingConversationIds = null, exi
     for await (const filePath of walkFiles(dirPath)) {
       const kind = classifyAssetFile(filePath);
       const basename = path.basename(filePath);
+      const assetKey = assetPointerId(basename);
       if (kind === "image") {
         imageCount += 1;
-        if (existingAssets?.imageNames?.has(basename)) {
+        if ((assetKey && existingAssets?.imageKeys?.has(assetKey)) || existingAssets?.imageNames?.has(basename)) {
           existingImageCount += 1;
         } else {
           newImageCount += 1;
@@ -386,7 +512,7 @@ async function archiveCandidateInfo(dirPath, existingConversationIds = null, exi
       }
       if (kind === "audio") {
         audioCount += 1;
-        if (existingAssets?.audioNames?.has(basename)) {
+        if ((assetKey && existingAssets?.audioKeys?.has(assetKey)) || existingAssets?.audioNames?.has(basename)) {
           existingAudioCount += 1;
         } else {
           newAudioCount += 1;
@@ -394,7 +520,7 @@ async function archiveCandidateInfo(dirPath, existingConversationIds = null, exi
       }
       if (kind === "document") {
         documentCount += 1;
-        if (existingAssets?.documentNames?.has(basename)) {
+        if ((assetKey && existingAssets?.documentKeys?.has(assetKey)) || existingAssets?.documentNames?.has(basename)) {
           existingDocumentCount += 1;
         } else {
           newDocumentCount += 1;
@@ -405,6 +531,7 @@ async function archiveCandidateInfo(dirPath, existingConversationIds = null, exi
     return {
       path: dirPath,
       label: path.basename(dirPath),
+      archive_fingerprint: archiveFingerprint,
       conversation_count: conversations.length,
       new_conversation_count: Math.max(0, conversations.length - alreadyIngestedCount),
       already_ingested_count: alreadyIngestedCount,
@@ -424,6 +551,7 @@ async function archiveCandidateInfo(dirPath, existingConversationIds = null, exi
       path: dirPath,
       label: path.basename(dirPath),
       error: error.message,
+      archive_fingerprint: "",
       conversation_count: 0,
       new_conversation_count: 0,
       already_ingested_count: 0,
@@ -620,10 +748,26 @@ function countConversationMessages(conversation) {
   return count;
 }
 
-async function copyArchiveAssets(archivePath, onStage = null) {
+function storedAssetFilename(assetKey, originalName, contentHash) {
+  const ext = path.extname(originalName).toLowerCase();
+  const safeKey = String(assetKey || contentHash || path.basename(originalName, ext))
+    .replace(/[^A-Za-z0-9._-]+/g, "_")
+    .slice(0, 140) || "asset";
+  return `${safeKey}${ext}`;
+}
+
+async function copyArchiveAssets(archivePath, archiveRecord, onStage = null) {
   await ensureDir(imageAssetsDir);
   await ensureDir(audioAssetsDir);
   await ensureDir(documentAssetsDir);
+  const manifest = await readAssetManifest();
+  const manifestByKey = new Map();
+  for (const asset of manifest.assets) {
+    if (asset && typeof asset === "object" && asset.asset_key) {
+      manifestByKey.set(asset.asset_key, asset);
+    }
+  }
+  await seedManifestIndexFromDisk(manifestByKey);
 
   let copiedImages = 0;
   let copiedAudio = 0;
@@ -645,24 +789,46 @@ async function copyArchiveAssets(archivePath, onStage = null) {
       continue;
     }
 
-    const destDir = kind === "image"
-      ? imageAssetsDir
-      : kind === "audio"
-        ? audioAssetsDir
-        : documentAssetsDir;
-    const destPath = path.join(destDir, path.basename(filePath));
-    const existingEntry = await fs.promises.lstat(destPath).catch(() => null);
-    if (existingEntry) {
-      if (existingEntry.isFile()) {
-        if (kind === "image") skippedImages += 1;
-        if (kind === "audio") skippedAudio += 1;
-        if (kind === "document") skippedDocuments += 1;
-        continue;
-      }
+    const basename = path.basename(filePath);
+    const assetKey = assetPointerId(basename);
+    const contentHash = !assetKey ? await hashFile(filePath) : "";
+    const canonicalKey = assetKey || contentHash;
+    if (!canonicalKey) {
+      continue;
+    }
 
-      if (existingEntry.isSymbolicLink()) {
-        await fs.promises.unlink(destPath);
+    const existingRecord = manifestByKey.get(canonicalKey) || null;
+    if (existingRecord) {
+      const recordedPath = existingRecord.stored_path
+        || (existingRecord.stored_filename
+          ? path.join(
+            existingRecord.kind === "image" ? imageAssetsDir : existingRecord.kind === "audio" ? audioAssetsDir : documentAssetsDir,
+            existingRecord.stored_filename,
+          )
+          : "");
+      const recordedExists = recordedPath ? await pathExists(recordedPath) : false;
+      if (!recordedExists) {
+        manifestByKey.delete(canonicalKey);
+        manifest.assets = manifest.assets.filter((asset) => asset && asset.asset_key !== canonicalKey);
       } else {
+        if (!Array.isArray(existingRecord.sources)) {
+          existingRecord.sources = [];
+        }
+        const alreadyRecorded = existingRecord.sources.some((source) => source && source.source_path === filePath);
+        if (!alreadyRecorded) {
+          existingRecord.sources.push({
+            archive_id: archiveRecord.archive_id,
+            archive_label: archiveRecord.label,
+            source_path: filePath,
+            imported_at: new Date().toISOString(),
+          });
+        }
+        if (existingRecord.legacy && !manifest.assets.some((asset) => asset && asset.asset_key === canonicalKey)) {
+          manifest.assets.push({
+            ...existingRecord,
+            legacy: false,
+          });
+        }
         if (kind === "image") skippedImages += 1;
         if (kind === "audio") skippedAudio += 1;
         if (kind === "document") skippedDocuments += 1;
@@ -670,8 +836,39 @@ async function copyArchiveAssets(archivePath, onStage = null) {
       }
     }
 
+    const destDir = kind === "image"
+      ? imageAssetsDir
+      : kind === "audio"
+        ? audioAssetsDir
+        : documentAssetsDir;
+    let destFilename = storedAssetFilename(assetKey, basename, contentHash);
+    let destPath = path.join(destDir, destFilename);
+    const existingEntry = await fs.promises.lstat(destPath).catch(() => null);
+    if (existingEntry && existingEntry.isSymbolicLink()) {
+      await fs.promises.unlink(destPath);
+    }
+
     try {
       await fs.promises.copyFile(filePath, destPath);
+      const assetRecord = {
+        asset_uuid: crypto.randomUUID(),
+        asset_key: canonicalKey,
+        asset_id: assetKey || "",
+        kind,
+        source_filename: basename,
+        stored_filename: destFilename,
+        stored_path: destPath,
+        mime_type: mimeTypeForExt(path.extname(basename)),
+        content_sha1: contentHash || await hashFile(destPath),
+        sources: [{
+          archive_id: archiveRecord.archive_id,
+          archive_label: archiveRecord.label,
+          source_path: filePath,
+          imported_at: new Date().toISOString(),
+        }],
+      };
+      manifest.assets.push(assetRecord);
+      manifestByKey.set(canonicalKey, assetRecord);
       if (kind === "image") copiedImages += 1;
       if (kind === "audio") copiedAudio += 1;
       if (kind === "document") copiedDocuments += 1;
@@ -686,6 +883,8 @@ async function copyArchiveAssets(archivePath, onStage = null) {
     }
   }
 
+  await writeAssetManifest(manifest);
+
   return {
     copied_images: copiedImages,
     copied_audio: copiedAudio,
@@ -696,7 +895,10 @@ async function copyArchiveAssets(archivePath, onStage = null) {
   };
 }
 
-async function importArchiveDirectory(archivePath, existingConversationIds, onStage = null) {
+async function importArchiveDirectory(archiveInfo, existingConversationIds, onStage = null) {
+  const archivePath = archiveInfo.path;
+  const sourcePath = archiveInfo.source_path || archivePath;
+  const sourceLabel = archiveInfo.label || path.basename(archivePath);
   const conversationsPath = path.join(archivePath, "conversations.json");
   if (onStage) {
     onStage({
@@ -707,6 +909,8 @@ async function importArchiveDirectory(archivePath, existingConversationIds, onSt
   const raw = await fs.promises.readFile(conversationsPath, "utf8");
   const parsed = JSON.parse(raw);
   const conversations = Array.isArray(parsed) ? parsed : [];
+  const archiveFingerprint = sha1(raw).slice(0, 12);
+  const archiveId = `archive-${archiveFingerprint}`;
   const newConversations = [];
   let totalMessageCount = 0;
   let importedMessageCount = 0;
@@ -731,7 +935,8 @@ async function importArchiveDirectory(archivePath, existingConversationIds, onSt
   }
 
   await ensureDir(chatsDir);
-  const outputName = `import-${slugify(path.basename(archivePath))}.ndjson`;
+  const archiveLabel = path.basename(archivePath);
+  const outputName = `import-${slugify(archiveLabel)}-${archiveFingerprint}.ndjson`;
   const outputPath = path.join(chatsDir, outputName);
 
   if (newConversations.length > 0) {
@@ -747,12 +952,42 @@ async function importArchiveDirectory(archivePath, existingConversationIds, onSt
     await fs.promises.appendFile(outputPath, payload, "utf8");
   }
 
-  const assetSummary = await copyArchiveAssets(archivePath, onStage);
+  const archiveManifest = await readArchiveManifest();
+  const importedAt = new Date().toISOString();
+  const archiveRecord = {
+    archive_uuid: crypto.randomUUID(),
+    archive_id: archiveId,
+    archive_fingerprint: archiveFingerprint,
+    label: sourceLabel,
+    source_path: sourcePath,
+    extracted_path: archivePath,
+    conversations_path: conversationsPath,
+    output_archive: outputName,
+    imported_at: importedAt,
+    total_conversations: conversations.length,
+    imported_conversations: newConversations.length,
+    total_message_count: totalMessageCount,
+    imported_message_count: importedMessageCount,
+  };
+  const existingArchiveIndex = archiveManifest.archives.findIndex((entry) => entry && entry.archive_id === archiveId);
+  if (existingArchiveIndex >= 0) {
+    archiveManifest.archives[existingArchiveIndex] = {
+      ...archiveManifest.archives[existingArchiveIndex],
+      ...archiveRecord,
+    };
+  } else {
+    archiveManifest.archives.push(archiveRecord);
+  }
+  await writeArchiveManifest(archiveManifest);
+
+  const assetSummary = await copyArchiveAssets(archivePath, archiveRecord, onStage);
   assetIndexPromise = null;
 
   return {
     path: archivePath,
-    label: path.basename(archivePath),
+    label: sourceLabel,
+    archive_id: archiveId,
+    archive_fingerprint: archiveFingerprint,
     output_archive: outputName,
     total_conversations: conversations.length,
     imported_conversations: newConversations.length,
@@ -780,6 +1015,7 @@ async function readJsonBody(req) {
 async function getAssetIndex() {
   if (!assetIndexPromise) {
     assetIndexPromise = (async () => {
+      const manifest = await readAssetManifest();
       const [imageFiles, audioFiles, documentFiles] = await Promise.all([
         discoverAssetFiles(imageAssetsDir, "image"),
         discoverAssetFiles(audioAssetsDir, "audio"),
@@ -787,6 +1023,30 @@ async function getAssetIndex() {
       ]);
 
       const index = new Map();
+      for (const asset of manifest.assets) {
+        if (!asset || typeof asset !== "object" || !asset.asset_key || !asset.stored_filename || !asset.kind) {
+          continue;
+        }
+        const dirPath = asset.kind === "image"
+          ? imageAssetsDir
+          : asset.kind === "audio"
+            ? audioAssetsDir
+            : documentAssetsDir;
+        const filePath = path.join(dirPath, asset.stored_filename);
+        if (!(await pathExists(filePath))) {
+          continue;
+        }
+        if (!index.has(asset.asset_key)) {
+          index.set(asset.asset_key, {
+            assetId: asset.asset_key,
+            kind: asset.kind,
+            filename: asset.stored_filename,
+            filePath,
+            mimeType: asset.mime_type || mimeTypeForExt(path.extname(asset.stored_filename)),
+            url: `/assets/${assetRouteSegment(asset.kind)}/${encodeURIComponent(asset.stored_filename)}`,
+          });
+        }
+      }
       for (const asset of [...imageFiles, ...audioFiles, ...documentFiles]) {
         if (!index.has(asset.assetId)) {
           index.set(asset.assetId, asset);
@@ -1105,10 +1365,10 @@ function messageReferencesAsset(message, assetId) {
     const name = typeof attachment.name === "string" ? attachment.name.toLowerCase() : "";
     const filename = typeof attachment.filename === "string" ? attachment.filename.toLowerCase() : "";
     const loweredAssetId = assetId.toLowerCase();
-    if (name && (`${loweredAssetId}-`.includes(name) || name.includes(loweredAssetId))) {
+    if (name && (name === loweredAssetId || name.startsWith(`${loweredAssetId}-`) || name.includes(`#${loweredAssetId}#`))) {
       return true;
     }
-    if (filename && normalizeAssetQuery(filename) === assetId) {
+    if (filename && (normalizeAssetQuery(filename) === assetId || filename === loweredAssetId)) {
       return true;
     }
   }
@@ -1138,6 +1398,7 @@ function serializeJob(job) {
     id: job.id,
     query: job.query,
     index: job.index,
+    mode: job.mode,
     state: job.state,
     error: job.error,
     total_bytes: job.totalBytes,
@@ -1219,7 +1480,7 @@ async function runImportJob(job, archiveInfos) {
     job.stage = `processing-${index + 1}`;
 
     try {
-      const result = await importArchiveDirectory(archiveInfo.path, existingConversationIds, (update) => {
+      const result = await importArchiveDirectory(archiveInfo, existingConversationIds, (update) => {
         archiveState.stage = update.stage || archiveState.stage;
         archiveState.detail = update.detail || "";
         if (Number.isFinite(update.conversation_count)) {
@@ -1268,6 +1529,7 @@ async function runSearch(job) {
     const assetIndex = await getAssetIndex();
     const conversationIdQuery = isConversationIdQuery(job.query) ? normalizeConversationId(job.query) : "";
     const assetQuery = normalizeAssetQuery(job.query);
+    job.mode = conversationIdQuery ? "conversation" : assetQuery ? "asset" : "text";
     job.archiveCount = archives.length;
     job.archives = archives.map((archive) => ({ archive_id: archive.archive_id, label: archive.label }));
 
@@ -1452,6 +1714,7 @@ function createJob(query, index) {
     id: crypto.randomUUID(),
     query,
     index,
+    mode: "text",
     state: "running",
     error: null,
     totalBytes: 0,
@@ -1490,11 +1753,11 @@ async function handleSearchStart(res, url) {
 
   cleanupJobs();
   const job = createJob(query, index);
-  sendJson(res, 200, { job_id: job.id });
+  sendJson(res, 200, { id: job.id });
 }
 
 function handleSearchStatus(res, url) {
-  const jobId = url.searchParams.get("id") || "";
+  const jobId = url.searchParams.get("id") || url.searchParams.get("job_id") || "";
   const job = jobs.get(jobId);
   if (!job) {
     sendJson(res, 404, { error: "Search job not found." });
@@ -1548,11 +1811,11 @@ async function handleImportStart(req, res) {
 
   cleanupJobs();
   const job = createImportJob(selectedCandidates);
-  sendJson(res, 200, { job_id: job.id });
+  sendJson(res, 200, { id: job.id });
 }
 
 function handleImportStatus(res, url) {
-  const jobId = url.searchParams.get("id") || "";
+  const jobId = url.searchParams.get("id") || url.searchParams.get("job_id") || "";
   const job = importJobs.get(jobId);
   if (!job) {
     sendJson(res, 404, { error: "Import job not found." });
@@ -1564,17 +1827,29 @@ function handleImportStatus(res, url) {
 
 async function handleAssetRequest(req, res, pathname) {
   const imagePrefix = "/assets/image/";
+  const imagesPrefix = "/assets/images/";
   const audioPrefix = "/assets/audio/";
+  const audiosPrefix = "/assets/audios/";
   const documentPrefix = "/assets/document/";
+  const documentsPrefix = "/assets/documents/";
   let kind = "";
   let filename = "";
 
-  if (pathname.startsWith(imagePrefix)) {
+  if (pathname.startsWith(imagesPrefix)) {
+    kind = "image";
+    filename = decodeURIComponent(pathname.slice(imagesPrefix.length));
+  } else if (pathname.startsWith(imagePrefix)) {
     kind = "image";
     filename = decodeURIComponent(pathname.slice(imagePrefix.length));
+  } else if (pathname.startsWith(audiosPrefix)) {
+    kind = "audio";
+    filename = decodeURIComponent(pathname.slice(audiosPrefix.length));
   } else if (pathname.startsWith(audioPrefix)) {
     kind = "audio";
     filename = decodeURIComponent(pathname.slice(audioPrefix.length));
+  } else if (pathname.startsWith(documentsPrefix)) {
+    kind = "document";
+    filename = decodeURIComponent(pathname.slice(documentsPrefix.length));
   } else if (pathname.startsWith(documentPrefix)) {
     kind = "document";
     filename = decodeURIComponent(pathname.slice(documentPrefix.length));

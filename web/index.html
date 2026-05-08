@@ -419,6 +419,12 @@
         }).format(date);
       }
 
+      function emptyResultMessage(mode) {
+        if (mode === 'conversation') return 'No matching conversation found.';
+        if (mode === 'asset') return 'No matching asset reference found.';
+        return 'No matching text hit found.';
+      }
+
       function renderTranscript(result, total, current, query, navigationGroups = []) {
         const transcript = result.transcript.map((message, messageIndex) => {
           const role = escapeHtml(message.role);
@@ -690,8 +696,8 @@
           });
           const payload = await response.json();
           if (!response.ok) throw new Error(payload.error || 'Import failed.');
-          activeImportJobId = payload.job_id;
-          pollImportJob(payload.job_id);
+          activeImportJobId = payload.id;
+          pollImportJob(payload.id);
         } catch (error) {
           importNoteEl.textContent = error.message;
           runImportsButton.disabled = false;
@@ -744,7 +750,7 @@
 
           setProgress(1, `100% scanned • ${payload.scanned_chats} chats checked • ${payload.total || 0} matches found across ${payload.archive_count || 0} archives`);
           if (!payload.result) {
-            setStatus('No matching assistant message found.');
+            setStatus(emptyResultMessage(payload.mode));
             resultEl.innerHTML = '<section class="empty">No transcript to display.</section>';
             return;
           }
@@ -797,8 +803,8 @@
             history.pushState({ query, index }, '', nextUrl);
           }
 
-          activeJobId = payload.job_id;
-          pollJob(payload.job_id, query, index);
+          activeJobId = payload.id;
+          pollJob(payload.id, query, index);
         } catch (error) {
           setStatus(error.message, true);
           setProgress(0, '', false);

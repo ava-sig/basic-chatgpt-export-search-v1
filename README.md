@@ -1,4 +1,4 @@
-# basic-chatgpt-export-search v1.1.0
+# basic-chatgpt-export-search v1.1.1
 
 `basic-chatgpt-export-search` is a local browser for ChatGPT exports.
 
@@ -108,6 +108,13 @@ During import, the app now keeps explicit per-archive job state and counts:
 - copied images, audio files, and documents
 - current processing stage for each archive
 
+The importer now also keeps explicit provenance records for:
+
+- imported archives
+- imported assets
+
+so archive identity, conversation identity, and asset identity can be audited separately instead of being inferred from filenames alone.
+
 ## Docker
 
 The container is designed so that `chats` and `assets` live on a host-mounted volume. That means users retain direct access to imported conversations and media from their own machine.
@@ -121,7 +128,7 @@ Inside Docker the recommended data layout is:
 ### Build
 
 ```bash
-docker build -t ava2016/basic-chatgpt-export-search:v1 .
+docker build -t ava2016/basic-chatgpt-export-search:v1.1.1 .
 ```
 
 ### Run
@@ -136,7 +143,7 @@ docker run --rm \
   -v "$(pwd)/chats:/data/chats" \
   -v "$(pwd)/assets:/data/assets" \
   -v "$(pwd)/imports:/imports" \
-  ava2016/basic-chatgpt-export-search:v1
+  ava2016/basic-chatgpt-export-search:v1.1.1
 ```
 
 That setup means:
@@ -181,7 +188,7 @@ The intended workflow is:
 ### Push to Docker Hub
 
 ```bash
-docker push ava2016/basic-chatgpt-export-search:v1
+docker push ava2016/basic-chatgpt-export-search:v1.1.1
 ```
 
 ## Repo layout
@@ -195,6 +202,20 @@ docker push ava2016/basic-chatgpt-export-search:v1
 - [`imports/`](./imports): canonical raw-export intake folder
 
 ## Changelog
+
+### v1.1.1
+
+- normalized search and import job APIs around `id`
+- kept `job_id` only as a temporary compatibility alias on status endpoints
+- added archive provenance records with stable archive fingerprints
+- changed imported NDJSON shard naming to include an archive fingerprint, so same-named exports no longer collapse into the same shard
+- added asset provenance records and canonical asset keys
+- changed asset dedupe/import logic to prefer canonical asset identity over basename-only checks
+- seeded provenance-aware dedupe from existing on-disk assets so legacy imports are not blindly duplicated
+- tightened asset-to-message matching to reduce false-positive asset hits
+- added top-level search `mode` serialization for clearer API behavior
+- normalized canonical asset URLs to `/assets/images/...`, `/assets/audio/...`, and `/assets/documents/...`
+- kept older singular asset routes as compatibility aliases during the transition
 
 ### v1.1.0
 
